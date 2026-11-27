@@ -47,8 +47,9 @@ LABEL org.opencontainers.image.source="https://github.com/ejie0404/midman"
 ENV NODE_ENV=production
 WORKDIR /app
 
-# Owned by root and read-only to the app user.
+# Owned by root and read-only to the app user, with writable evidence dir mounted by compose.
 COPY --from=build /out /app
+RUN mkdir -p /var/lib/midman/evidence && chown -R node:node /var/lib/midman/evidence
 
 USER node
 

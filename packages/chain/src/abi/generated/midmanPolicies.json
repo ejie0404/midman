@@ -3,7 +3,7 @@
   "source": "forge-artifact",
   "artifact": "packages/contracts/out/MidmanPolicies.sol/MidmanPolicies.json",
   "solc": "0.8.26+commit.8a97fa7a",
-  "abiHash": "0804d0cca68b730fed8242577b6e81be74fc1eb36599fca46b62f5d512ffb4d3",
+  "abiHash": "458b84d895c220f6e734b64ab5848fcd54589262298143e64c7753d9110d0fdf",
   "abi": [
     {
       "type": "constructor",
@@ -261,6 +261,40 @@
     },
     {
       "type": "function",
+      "name": "effectiveDeadline",
+      "inputs": [
+        {
+          "name": "anchor",
+          "type": "uint64",
+          "internalType": "uint64"
+        },
+        {
+          "name": "original",
+          "type": "uint64",
+          "internalType": "uint64"
+        },
+        {
+          "name": "outagePolicyId",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "eff",
+          "type": "uint64",
+          "internalType": "uint64"
+        },
+        {
+          "name": "available",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
       "name": "evidencePolicies",
       "inputs": [
         {
@@ -362,6 +396,19 @@
           "name": "contentHash",
           "type": "bytes32",
           "internalType": "bytes32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "feedUp",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool",
+          "internalType": "bool"
         }
       ],
       "stateMutability": "view"
@@ -1425,6 +1472,11 @@
     {
       "type": "error",
       "name": "BadPanel",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "BadTerms",
       "inputs": []
     },
     {

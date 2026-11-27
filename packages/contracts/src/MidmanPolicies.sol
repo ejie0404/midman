@@ -2,6 +2,7 @@
 pragma solidity 0.8.26;
 
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {BadTerms} from "./DealTypes.sol";
 
 /// @notice Append-only policy registry, token allowlist, reviewer panels with
 /// epoch rotation, operational roles, and optional L2 sequencer outage ledger.
@@ -599,5 +600,144 @@ contract MidmanPolicies {
     /// @notice Legacy alias for the i-th retained interval.
     function outages(uint256 i) external view returns (uint64 start, uint64 end) {
         return outageAt(i);
+    }
+
+    // ---- Outage-adjusted deadline engine (P-09) ----
+    uint256 internal constant MAX_PASSES = 64;
+
+    struct FeedStatus {
+        bool ok;
+        bool up;
+        int256 answer;
+        uint64 startedAt;
+        uint64 updatedAt;
+        uint80 roundId;
+        uint80 answeredInRound;
+    }
+
+    function _readFeed() internal view returns (FeedStatus memory fs) {
+        address feed = sequencerFeed;
+        if (feed == address(0)) {
+            fs.ok = true;
+            fs.up = true;
+            return fs;
+        }
+        (bool success, bytes memory ret) = feed.staticcall(abi.encodeWithSignature("latestRoundData()"));
+        if (!success || ret.length != 160) return fs;
+        (uint80 rid, int256 ans, uint256 startedAt, uint256 updatedAt, uint80 air) =
+            abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
+        if (rid == 0 || air != rid) return fs;
+        if (startedAt == 0 || startedAt > block.timestamp) return fs;
+        if (updatedAt == 0 || updatedAt > block.timestamp) return fs;
+        fs.ok = true;
+        fs.up = ans == 0;
+        fs.answer = ans;
+        fs.startedAt = uint64(startedAt);
+        fs.updatedAt = uint64(updatedAt);
+        fs.roundId = rid;
+        fs.answeredInRound = air;
+    }
+
+    function _liveTrailing() internal view returns (bool ok, bool has, uint64 s, uint64 e) {
+        address feed = sequencerFeed;
+        if (feed == address(0)) return (true, false, 0, 0);
+        FeedStatus memory fs = _readFeed();
+        if (!fs.ok) return (false, false, 0, 0);
+        if (!fs.up) return (true, true, fs.startedAt, uint64(block.timestamp));
+        (bool ok2, bytes memory ret2) =
+            feed.staticcall(abi.encodeWithSignature("getRoundData(uint80)", fs.answeredInRound - 1));
+        if (!ok2 || ret2.length != 160) return (false, false, 0, 0);
+        (uint80 prid, int256 pans, uint256 pstart,, uint80 pair) =
+            abi.decode(ret2, (uint80, int256, uint256, uint256, uint80));
+        if (pans == 0 && pstart == 0) return (true, false, 0, 0);
+        if (pstart == 0 || pstart > fs.startedAt) return (false, false, 0, 0);
+        if (pair != 0 && pair != prid) return (false, false, 0, 0);
+        if (pans != 1) return (true, false, 0, 0);
+        return (true, true, uint64(pstart), fs.startedAt);
+    }
+
+    function feedUp() external view returns (bool) {
+        FeedStatus memory fs = _readFeed();
+        return fs.ok && fs.up;
+    }
+
+    function effectiveDeadline(uint64 anchor, uint64 original, bytes32 outagePolicyId)
+        external
+        view
+        returns (uint64 eff, bool available)
+    {
+        OutagePolicy storage op = outagePolicies[outagePolicyId];
+        require(op.exists, BadTerms());
+        uint32 grace = op.gracePeriodSeconds;
+
+        if (outageSaturated) return (original, false);
+        if (anchor < prunedBefore) return (original, false);
+
+        {
+            FeedStatus memory fs = _readFeed();
+            if (!fs.ok) return (original, false);
+            if (!watermarkCovers(fs.roundId, fs.up)) return (original, false);
+        }
+
+        Outage[] memory ledger = outageLedger;
+        uint256 n = ledger.length;
+
+        (bool liveOk, bool hasLive, uint64 ls, uint64 le) = _liveTrailing();
+        if (!liveOk) return (original, false);
+        if (hasLive) {
+            for (uint256 i = 0; i < n; i++) {
+                if (ledger[i].start == ls && ledger[i].end == le) {
+                    hasLive = false;
+                    break;
+                }
+            }
+        }
+
+        uint64 e = original;
+        bool converged = false;
+        for (uint256 pass = 0; pass < MAX_PASSES; pass++) {
+            uint256 dt = 0;
+            uint256 gr = 0;
+            uint64 minPartial = type(uint64).max;
+            bool hasPartial = false;
+            for (uint256 i = 0; i < n; i++) {
+                uint64 st = ledger[i].start;
+                uint64 en = ledger[i].end;
+                if (st >= e || en <= anchor) continue;
+                uint64 lo = st > anchor ? st : anchor;
+                if (en <= e) {
+                    dt += uint256(en - lo);
+                } else {
+                    dt += uint256(e - lo);
+                    if (en < minPartial) minPartial = en;
+                    hasPartial = true;
+                }
+                gr += grace;
+            }
+            if (hasLive && ls < e && le > anchor) {
+                uint64 lo = ls > anchor ? ls : anchor;
+                if (le <= e) {
+                    dt += uint256(le - lo);
+                } else {
+                    dt += uint256(e - lo);
+                    if (le < minPartial) minPartial = le;
+                    hasPartial = true;
+                }
+                gr += grace;
+            }
+            uint256 ne = uint256(original) + dt + gr;
+            if (ne > type(uint64).max) return (original, false);
+            if (ne <= e) {
+                converged = true;
+                break;
+            }
+            if (hasPartial) {
+                e = minPartial;
+            } else {
+                e = uint64(ne);
+            }
+        }
+        if (!converged) return (original, false);
+        return (e, true);
     }
 }

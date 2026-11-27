@@ -96,6 +96,9 @@ services:
       TRUST_PROXY: 172.28.0.0/24
       CLAMAV_HOST: clamav
       CLAMAV_PORT: "3310"
+      EVIDENCE_DIR: /var/lib/midman/evidence
+    volumes:
+      - evidence_data:/var/lib/midman/evidence
     healthcheck:
       test:
         - CMD
@@ -215,6 +218,7 @@ volumes:
   postgres_data:
   clamav_db:
   worker_state:
+  evidence_data:
 
 networks:
   # Public-facing: Caddy, web, api. Fixed subnet so the API can trust Caddy

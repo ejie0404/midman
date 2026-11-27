@@ -258,6 +258,40 @@ export const MIDMAN_POLICIES_ABI = [
   },
   {
     "type": "function",
+    "name": "effectiveDeadline",
+    "inputs": [
+      {
+        "name": "anchor",
+        "type": "uint64",
+        "internalType": "uint64"
+      },
+      {
+        "name": "original",
+        "type": "uint64",
+        "internalType": "uint64"
+      },
+      {
+        "name": "outagePolicyId",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "eff",
+        "type": "uint64",
+        "internalType": "uint64"
+      },
+      {
+        "name": "available",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "evidencePolicies",
     "inputs": [
       {
@@ -359,6 +393,19 @@ export const MIDMAN_POLICIES_ABI = [
         "name": "contentHash",
         "type": "bytes32",
         "internalType": "bytes32"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "feedUp",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool",
+        "internalType": "bool"
       }
     ],
     "stateMutability": "view"
@@ -1422,6 +1469,11 @@ export const MIDMAN_POLICIES_ABI = [
   {
     "type": "error",
     "name": "BadPanel",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "BadTerms",
     "inputs": []
   },
   {
