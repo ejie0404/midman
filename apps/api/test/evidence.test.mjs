@@ -9,7 +9,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { recoverMessageAddress } from "viem";
 // NOTE: evidence routes only — server.ts is intentionally not imported here.
 import { registerEvidenceRoutes } from "../dist/evidence/routes.js";
-import { getSharedBlobStore, __resetBlobStoreForTests } from "../dist/evidence/store.js";
+import { getSharedBlobStore, S3EncryptedStore, __resetBlobStoreForTests } from "../dist/evidence/store.js";
 import { getSharedRegistry, __resetRegistryForTests } from "../dist/evidence/registry.js";
 import { __resetReceiptSignerForTests } from "../dist/evidence/receipts.js";
 import { dueForPurge, purgeExpired, RETENTION_SECONDS } from "../dist/evidence/retention.js";
@@ -468,5 +468,31 @@ describe("evidence subsystem", () => {
     assert.equal(bundle.json().count, 1);
     assert.ok(!("bytes" in bundle.json()));
     await rm(evidenceDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it("S3EncryptedStore wires S3_ACCESS_KEY and S3_SECRET_KEY into the S3Client credentials", async () => {
+    const prevAccess = process.env["S3_ACCESS_KEY"];
+    const prevSecret = process.env["S3_SECRET_KEY"];
+    const prevEndpoint = process.env["S3_ENDPOINT"];
+    const prevRegion = process.env["S3_REGION"];
+    try {
+      process.env["S3_ACCESS_KEY"] = "r2-test-access";
+      process.env["S3_SECRET_KEY"] = "r2-test-secret";
+      process.env["S3_ENDPOINT"] = "https://example.r2.cloudflarestorage.com";
+      process.env["S3_REGION"] = "auto";
+      const store = new S3EncryptedStore("midman-evidence");
+      const creds = await store.client.config.credentials();
+      assert.equal(creds.accessKeyId, "r2-test-access");
+      assert.equal(creds.secretAccessKey, "r2-test-secret");
+    } finally {
+      if (prevAccess === undefined) delete process.env["S3_ACCESS_KEY"];
+      else process.env["S3_ACCESS_KEY"] = prevAccess;
+      if (prevSecret === undefined) delete process.env["S3_SECRET_KEY"];
+      else process.env["S3_SECRET_KEY"] = prevSecret;
+      if (prevEndpoint === undefined) delete process.env["S3_ENDPOINT"];
+      else process.env["S3_ENDPOINT"] = prevEndpoint;
+      if (prevRegion === undefined) delete process.env["S3_REGION"];
+      else process.env["S3_REGION"] = prevRegion;
+    }
   });
 });

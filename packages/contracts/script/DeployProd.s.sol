@@ -45,6 +45,7 @@ pragma solidity 0.8.26;
 //   POLICY_BOND, POLICY_ARBITRATION, POLICY_OUTAGE, POLICY_CATASTROPHIC.
 
 import {Script, console} from "forge-std/Script.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {MidmanHub} from "../src/MidmanHub.sol";
 import {MidmanPolicies} from "../src/MidmanPolicies.sol";
 
@@ -140,13 +141,20 @@ abstract contract DeployProdBase {
         address hub;
     }
 
+    function _allowsNoSequencerFeed(uint256 chainId) internal pure returns (bool) {
+        return chainId == 1 || chainId == 11155111 || chainId == 56 || chainId == 97 || chainId == 137
+            || chainId == 80002;
+    }
+
     // ---- Validation ----
 
     function _validateProd(ProdConfig memory c, address registrar) internal view {
         require(c.chainId != 0, "DeployProd: CHAIN_ID required");
         require(block.chainid == c.chainId, "DeployProd: chain id mismatch (set CHAIN_ID explicitly)");
         _requireNonZero(c.usdc, "USDC_ADDRESS");
-        _requireNonZero(c.feed, "FEED_ADDRESS");
+        if (!_allowsNoSequencerFeed(c.chainId)) {
+            _requireNonZero(c.feed, "FEED_ADDRESS");
+        }
         _requireNonZero(c.governance, "GOVERNANCE");
         _requireNonZero(c.pauser, "PAUSER");
         _requireNonZero(c.admissionSigner, "ADMISSION_SIGNER");
@@ -257,9 +265,15 @@ abstract contract DeployProdBase {
             _derived(c.readinessHash, "REQUIRED"),
             DeployPolicyValues.READINESS_REQUIRED_FLAG
         );
+        uint8 primaryDecimals = IERC20Metadata(c.usdc).decimals();
+        require(primaryDecimals >= 6 && primaryDecimals <= 18, "DeployProd: token decimals must be 6..18");
+        uint256 bondScale = 10 ** (primaryDecimals - 6);
         policies.registerEvidencePolicy(DeployPolicyIds.EVIDENCE, c.evidenceHash);
         policies.registerBondPolicy(
-            DeployPolicyIds.BOND, c.bondHash, DeployPolicyValues.BOND_CLAIMANT, DeployPolicyValues.BOND_RESPONDENT
+            DeployPolicyIds.BOND,
+            c.bondHash,
+            DeployPolicyValues.BOND_CLAIMANT * bondScale,
+            DeployPolicyValues.BOND_RESPONDENT * bondScale
         );
         policies.registerArbitrationPolicy(
             DeployPolicyIds.ARBITRATION, c.arbitrationHash, DeployPolicyValues.ARBITRATION_TIERS_ALLOWED
@@ -271,6 +285,7 @@ abstract contract DeployProdBase {
             DeployPolicyValues.OUTAGE_MAX_INTERVALS
         );
         policies.registerCatastrophicPolicy(DeployPolicyIds.CATASTROPHIC, c.catastrophicHash);
+        policies.registerToken(c.usdc, primaryDecimals == 6);
         MidmanHub hub = new MidmanHub(c.usdc, address(policies));
         out = ProdDeployment({policies: address(policies), hub: address(hub)});
     }
@@ -363,6 +378,8 @@ contract DeployProd is Script, DeployProdBase {
         c.outageHash = vm.envOr("POLICY_OUTAGE", bytes32(0));
         c.catastrophicHash = vm.envOr("POLICY_CATASTROPHIC", bytes32(0));
 
+        address usdt = vm.envOr("USDT_ADDRESS", address(0));
+
         console.log("========================================================");
         console.log("Midman V1 PRODUCTION deployment (hardened, no fallbacks)");
         console.log("========================================================");
@@ -373,16 +390,22 @@ contract DeployProd is Script, DeployProdBase {
 
         vm.startBroadcast();
         out = _deployProd(c, msg.sender);
+        if (usdt != address(0) && usdt != c.usdc) {
+            MidmanPolicies(out.policies).registerToken(usdt, false);
+        }
         vm.stopBroadcast();
 
-        _printManifest(c, out);
+        _printManifest(c, usdt, out);
     }
 
-    function _printManifest(ProdConfig memory c, ProdDeployment memory out) internal view {
+    function _printManifest(ProdConfig memory c, address usdt, ProdDeployment memory out) internal view {
         console.log("");
         console.log("===== DEPLOYMENT MANIFEST SKELETON (fill deploy/manifest.<chain>.json) =====");
         console.log(string.concat('  "contracts": {'));
         console.log(string.concat('    "usdc": "', vm.toString(c.usdc), '",'));
+        if (usdt != address(0)) {
+            console.log(string.concat('    "usdt": "', vm.toString(usdt), '",'));
+        }
         console.log(string.concat('    "sequencerFeed": "', vm.toString(c.feed), '",'));
         console.log(string.concat('    "policies": "', vm.toString(out.policies), '",'));
         console.log(string.concat('    "hub": "', vm.toString(out.hub), '",'));

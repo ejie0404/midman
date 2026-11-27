@@ -184,7 +184,14 @@ function randomBoundary(): string {
 
 /** App/domain bound into metadata-bound evidence signatures. */
 const EVIDENCE_AUTH_APP = "midman";
-const EVIDENCE_AUTH_DOMAIN = "midman.local";
+
+export function evidenceAuthDomain(): string {
+  const configured =
+    typeof process !== "undefined" ? (process.env["NEXT_PUBLIC_EVIDENCE_AUTH_DOMAIN"] ?? "").trim() : "";
+  if (configured !== "") return configured;
+  if (typeof window !== "undefined" && window.location?.hostname) return window.location.hostname;
+  return "midman.local";
+}
 
 /** Metadata-bound request fields (evidence mutations). */
 export interface EvidenceRequestMetadata {
@@ -538,7 +545,7 @@ async function requestSigned<T>(args: {
     const nonce = randomNonceHex();
     const message = buildEvidenceMetadataMessage({
       app: EVIDENCE_AUTH_APP,
-      domain: EVIDENCE_AUTH_DOMAIN,
+      domain: evidenceAuthDomain(),
       method: args.method,
       path: args.path,
       dealId: args.metadata.dealId,
@@ -630,17 +637,36 @@ async function postSignedJson<T>(
 function normalizeList<T>(payload: unknown): readonly T[] {
   if (Array.isArray(payload)) return payload as readonly T[];
   if (payload && typeof payload === "object") {
-    const inner = (payload as Record<string, unknown>)["messages"] ?? (payload as Record<string, unknown>)["manifest"];
+    const rec = payload as Record<string, unknown>;
+    const inner = rec["entries"] ?? rec["messages"] ?? rec["manifest"];
     if (Array.isArray(inner)) return inner as readonly T[];
   }
   return [];
 }
 
+function normalizeScan(scan: unknown): string {
+  if (typeof scan === "string") return scan;
+  if (scan && typeof scan === "object") {
+    const status = (scan as { status?: unknown }).status;
+    if (typeof status === "string") return status;
+  }
+  return "unknown";
+}
+
 // ---- Endpoint wrappers (exactly per contract) ----
 
 /** GET /categories — signed. Throws ApiError(404/…) when not yet deployed. */
-export function fetchCategories(auth: RequestSigner, fetchImpl?: typeof fetch): Promise<readonly CategoryDef[]> {
-  return getSigned<readonly CategoryDef[]>("/categories", auth, fetchImpl);
+export async function fetchCategories(auth: RequestSigner, fetchImpl?: typeof fetch): Promise<readonly CategoryDef[]> {
+  const payload = await getSigned<readonly CategoryDef[] | { categories: readonly CategoryDef[] }>(
+    "/categories",
+    auth,
+    fetchImpl,
+  );
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === "object" && Array.isArray((payload as { categories?: unknown }).categories)) {
+    return (payload as { categories: readonly CategoryDef[] }).categories;
+  }
+  return [];
 }
 
 /**
@@ -684,7 +710,7 @@ export async function uploadEvidence(
   const contentSha256 = await sha256hex(input.fileBytes);
   // Metadata-bound signature (server requires it for mutations): binds the
   // deal, action, content hash and the parsed multipart filename/mime/size.
-  return requestSigned<UploadEvidenceResult>({
+  const result = await requestSigned<Omit<UploadEvidenceResult, "scan"> & { readonly scan: unknown }>({
     auth,
     method: "POST",
     path: `/deals/${encodeURIComponent(dealId)}/evidence`,
@@ -701,6 +727,7 @@ export async function uploadEvidence(
     contentType: encoded.contentType,
     fetchImpl,
   });
+  return { ...result, scan: normalizeScan(result.scan) };
 }
 
 /** GET /deals/:dealId/evidence — signed. Returns the chained manifest + head. */
@@ -709,12 +736,23 @@ export async function fetchManifest(
   auth: RequestSigner,
   fetchImpl?: typeof fetch,
 ): Promise<EvidenceManifestResult> {
-  const payload = await getSigned<{ manifest: readonly EvidenceManifestEntry[]; head: string }>(
-    `/deals/${encodeURIComponent(dealId)}/evidence`,
-    auth,
-    fetchImpl,
-  );
-  return { manifest: normalizeList<EvidenceManifestEntry>(payload.manifest ?? payload), head: payload.head ?? "" };
+  const payload = await getSigned<{
+    entries?: readonly Record<string, unknown>[];
+    manifest?: readonly Record<string, unknown>[];
+    head?: string;
+  }>(`/deals/${encodeURIComponent(dealId)}/evidence`, auth, fetchImpl);
+  const rawList = normalizeList<Record<string, unknown>>(payload);
+  const manifest: EvidenceManifestEntry[] = rawList.map((raw) => ({
+    seq: Number(raw["seq"] ?? 0),
+    fileHash: String(raw["fileHash"] ?? ""),
+    prevHash: String(raw["prevHash"] ?? ""),
+    kind: String(raw["kind"] ?? ""),
+    description: String(raw["description"] ?? ""),
+    uploader: String(raw["uploader"] ?? ""),
+    uploadedAt: String(raw["uploadedAt"] ?? raw["at"] ?? ""),
+    scan: normalizeScan(raw["scan"]),
+  }));
+  return { manifest, head: typeof payload?.head === "string" ? payload.head : "" };
 }
 
 /** GET /evidence/:fileHash/receipt?dealId= — signed. */
@@ -773,21 +811,32 @@ export async function fetchExportBundle(
 }
 
 /**
- * POST /deals/:dealId/restore-check — signed empty-object body.
- * Assumption: route path + `{}` body; a 404 falls back to a UI notice.
+ * POST /deals/:dealId/evidence/restore-check — signed `{ fileHash }` body.
+ * Accepts `(dealId, fileHash, auth, fetchImpl?)` or legacy `(dealId, auth, fetchImpl?)`.
  */
 export async function postRestoreCheck(
   dealId: string,
-  auth: RequestSigner,
+  fileHashOrAuth: string | RequestSigner,
+  authOrFetch?: RequestSigner | typeof fetch,
   fetchImpl?: typeof fetch,
 ): Promise<RestoreCheckResult> {
-  const payload = await postSignedJson<{ ok: boolean; detail?: unknown }>(
-    `/deals/${encodeURIComponent(dealId)}/restore-check`,
-    {},
+  const hasFileHash = typeof fileHashOrAuth === "string";
+  const fileHash = hasFileHash ? fileHashOrAuth : undefined;
+  const auth = (hasFileHash ? authOrFetch : fileHashOrAuth) as RequestSigner;
+  const impl = (hasFileHash ? fetchImpl : authOrFetch) as typeof fetch | undefined;
+  const payload = await postSignedJson<{ ok: boolean; detail?: unknown; recomputed?: unknown }>(
+    `/deals/${encodeURIComponent(dealId)}/evidence/restore-check`,
+    fileHash ? { fileHash } : {},
     auth,
-    fetchImpl,
+    impl,
   );
-  return { ok: payload.ok === true, detail: typeof payload.detail === "string" ? payload.detail : "" };
+  const detail =
+    typeof payload.detail === "string"
+      ? payload.detail
+      : typeof payload.recomputed === "string"
+        ? `verified ${payload.recomputed}`
+        : "";
+  return { ok: payload.ok === true, detail };
 }
 
 /** GET /deals/:dealId/messages — signed. Accepts a bare array or {messages}. */

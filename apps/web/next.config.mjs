@@ -13,6 +13,9 @@
 // absolute origin directly (NEXT_PUBLIC_API_URL) with credentials include.
 // Cookie attributes then require SameSite=None; Secure on the API origin.
 
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 const DEFAULT_API_ORIGIN = "http://localhost:3001";
 
 function apiOrigin() {
@@ -59,6 +62,11 @@ const SECURITY_HEADERS = [
 const config = {
   reactStrictMode: true,
   poweredByHeader: false,
+  // Standalone output for the container image (deploy/docker/web.Dockerfile).
+  // The tracing root is the monorepo root so workspace packages
+  // (@midman/chain, shared, api-client) are traced into the standalone bundle.
+  output: "standalone",
+  outputFileTracingRoot: path.join(path.dirname(fileURLToPath(import.meta.url)), "../.."),
   async headers() {
     return [{ source: "/:path*", headers: SECURITY_HEADERS }];
   },

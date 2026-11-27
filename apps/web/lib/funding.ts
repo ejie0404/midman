@@ -20,6 +20,7 @@
 // in tests (no enums, namespaces, or parameter properties).
 
 import { encodeFunctionData, type Address, type Hash, type TransactionReceipt } from "viem";
+import { findKnownToken } from "@midman/shared";
 import { ABSENT_SIGNATURE } from "@midman/api-client";
 import type { RelayFundPayload as CanonicalRelayFundPayload } from "@midman/api-client";
 import { DEAL_TERMS_FIELDS, EIP712_DOMAIN, HUB_ABI, TYPES } from "@midman/chain";
@@ -111,12 +112,12 @@ export interface FundingDeps {
   readonly allowanceSufficient?: boolean;
 }
 
-function walletOf(deps: FundingDeps): WalletClientLike {
-  return (deps.walletClient ?? getWalletClient()) as unknown as WalletClientLike;
+function walletOf(deps: FundingDeps, chainId?: number): WalletClientLike {
+  return (deps.walletClient ?? getWalletClient(chainId)) as unknown as WalletClientLike;
 }
 
-function publicOf(deps: FundingDeps): PublicClientLike {
-  return (deps.publicClient ?? getPublicClient()) as unknown as PublicClientLike;
+function publicOf(deps: FundingDeps, chainId?: number): PublicClientLike {
+  return (deps.publicClient ?? getPublicClient(chainId)) as unknown as PublicClientLike;
 }
 
 // ---- Bundle types (defensive, alias-tolerant) ----
@@ -218,6 +219,9 @@ export interface FundingBundle {
   readonly chainId: number;
   readonly hub: Address;
   readonly token: Address;
+  readonly tokenSymbol?: string;
+  readonly tokenDecimals?: number;
+  readonly supportsEip3009?: boolean;
   readonly principalUnits: string;
   readonly fundedUnits: string;
   readonly prepaidBuyerFeeUnits: string;
@@ -525,6 +529,10 @@ export function parseFundingBundle(raw: unknown, draftId = ""): FundingBundle {
   if (template["action"] !== "fund") throw new Error('Funding bundle: relayActionTemplate.action must be "fund"');
   const templateParams = asRecord(template["params"], "relayActionTemplate.params");
 
+  const tokenSymbolRaw = data["tokenSymbol"];
+  const tokenDecimalsRaw = data["tokenDecimals"];
+  const supportsEip3009Raw = data["supportsEip3009"];
+
   return {
     draftId: draftId || (typeof data["draftId"] === "string" ? (data["draftId"] as string) : ""),
     dealId,
@@ -532,6 +540,11 @@ export function parseFundingBundle(raw: unknown, draftId = ""): FundingBundle {
     chainId,
     hub,
     token,
+    ...(typeof tokenSymbolRaw === "string" && tokenSymbolRaw !== "" ? { tokenSymbol: tokenSymbolRaw } : {}),
+    ...(typeof tokenDecimalsRaw === "number" && Number.isInteger(tokenDecimalsRaw)
+      ? { tokenDecimals: tokenDecimalsRaw }
+      : {}),
+    ...(typeof supportsEip3009Raw === "boolean" ? { supportsEip3009: supportsEip3009Raw } : {}),
     principalUnits,
     fundedUnits,
     prepaidBuyerFeeUnits,
@@ -644,8 +657,11 @@ const TOKEN_DOMAIN_ABI = [
  * "USD Coin" / "2"). Read from chain so the signature always matches the
  * deployed token instead of a hard-coded name.
  */
-export async function readTokenDomain(token: Address, deps: FundingDeps = {}): Promise<TokenDomain> {
-  const client = publicOf(deps);
+export async function readTokenDomain(
+  token: Address,
+  deps: FundingDeps & { readonly chainId?: number } = {},
+): Promise<TokenDomain> {
+  const client = publicOf(deps, deps.chainId);
   if (typeof client.readContract !== "function") throw new Error("Funding: no public client to read the token domain");
   try {
     const domain = (await client.readContract({
@@ -687,8 +703,8 @@ export async function signPayment3009(
   const p = bundle.payment3009;
   if (!p) throw new Error("Funding: this deal has no gasless deposit parameters");
   if (account.toLowerCase() !== p.from.toLowerCase()) throw new Error("Funding: only the buyer can authorize the deposit");
-  const domain = deps.tokenDomain ?? (await readTokenDomain(bundle.token, deps));
-  const client = walletOf(deps) as unknown as TypedDataSigner;
+  const domain = deps.tokenDomain ?? (await readTokenDomain(bundle.token, { ...deps, chainId: bundle.chainId }));
+  const client = walletOf(deps, bundle.chainId) as unknown as TypedDataSigner;
   const signature = (await client.signTypedData({
     account,
     domain: { name: domain.name, version: domain.version, chainId: bundle.chainId, verifyingContract: bundle.token },
@@ -1008,26 +1024,41 @@ export async function fetchFundingStatus(draftId: string, deps: FundingDeps = {}
 
 // ---- Direct path: ensureChain -> optional approve -> fund() -> assert event ----
 
-async function requiresApproval(bundle: FundingBundle, owner: Address, deps: FundingDeps): Promise<boolean> {
-  // Allowance path only: the buyer must approve the hub unless on-chain
-  // allowance already covers it (the EIP-3009 path never needs approval).
-  if (deps.allowanceSufficient === true) return false;
-  if (deps.allowanceSufficient === false) return true;
-  const client = deps.publicClient as PublicClientLike | undefined;
+async function approvalStatus(
+  bundle: FundingBundle,
+  owner: Address,
+  deps: FundingDeps,
+): Promise<{ needed: boolean; current: bigint | null }> {
+  if (deps.allowanceSufficient === true) return { needed: false, current: null };
+  if (deps.allowanceSufficient === false) return { needed: true, current: 0n };
+  const client = (deps.publicClient ?? getPublicClient(bundle.chainId)) as PublicClientLike | undefined;
   if (client && typeof client.readContract === "function") {
     try {
-      const current = (await client.readContract({
-        address: bundle.token,
-        abi: ERC20_ABI,
-        functionName: "allowance",
-        args: [owner, bundle.hub],
-      })) as bigint | number | string;
-      return BigInt(current) < BigInt(bundle.fundedUnits);
+      const current = BigInt(
+        (await client.readContract({
+          address: bundle.token,
+          abi: ERC20_ABI,
+          functionName: "allowance",
+          args: [owner, bundle.hub],
+        })) as bigint | number | string,
+      );
+      return { needed: current < BigInt(bundle.fundedUnits), current };
     } catch {
       // Unreadable allowance: approve rather than risk a reverted fund().
     }
   }
-  return true;
+  return { needed: true, current: null };
+}
+
+/** True when ERC-20 approve requires resetting a non-zero allowance to 0 first (Ethereum Mainnet USDT). */
+export function needsZeroResetApprove(
+  chainId: number,
+  token: Address,
+  currentAllowance: bigint | null,
+  neededUnits: bigint,
+): boolean {
+  if (currentAllowance === null || currentAllowance <= 0n || currentAllowance >= neededUnits) return false;
+  return Boolean(findKnownToken(chainId, token)?.resetApprovalBeforeIncrease);
 }
 
 export interface DirectFundResult {
@@ -1050,20 +1081,30 @@ export async function directFund(
   sigs: FundStructSignatures,
   deps: FundingDeps = {},
 ): Promise<DirectFundResult> {
-  const wallet = walletOf(deps);
+  const wallet = walletOf(deps, bundle.chainId);
   await ensureChainId(wallet as unknown as { getChainId(): Promise<number> }, bundle.chainId);
 
   const payer = deps.account ?? (await getAccount());
-  const publicClient = publicOf(deps);
+  const publicClient = publicOf(deps, bundle.chainId);
 
   let approveTxHash: Hash | null = null;
   // A 3009 authorization moves the USDC itself: no approve transaction.
-  if (sigs.payment === undefined && (await requiresApproval(bundle, payer, deps))) {
-    const approveData = buildApproveCalldata(bundle.hub, bundle.fundedUnits);
-    const approveReceipt = await waitForReceipt(await wallet.sendTransaction({ account: payer, to: bundle.token, data: approveData }), {
-      publicClient,
-    });
-    approveTxHash = approveReceipt.transactionHash;
+  if (sigs.payment === undefined) {
+    const status = await approvalStatus(bundle, payer, deps);
+    if (status.needed) {
+      if (needsZeroResetApprove(bundle.chainId, bundle.token, status.current, BigInt(bundle.fundedUnits))) {
+        const resetData = buildApproveCalldata(bundle.hub, "0");
+        await waitForReceipt(await wallet.sendTransaction({ account: payer, to: bundle.token, data: resetData }), {
+          publicClient,
+        });
+      }
+      const approveData = buildApproveCalldata(bundle.hub, bundle.fundedUnits);
+      const approveReceipt = await waitForReceipt(
+        await wallet.sendTransaction({ account: payer, to: bundle.token, data: approveData }),
+        { publicClient },
+      );
+      approveTxHash = approveReceipt.transactionHash;
+    }
   }
 
   const fundData = buildFundCalldata(bundle, sigs);

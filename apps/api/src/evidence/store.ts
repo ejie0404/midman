@@ -602,11 +602,14 @@ export class S3EncryptedStore implements EncryptedBlobStore {
     if (!bucket) throw new Error("S3_BUCKET is required for S3EncryptedStore");
     this.bucket = bucket;
     const endpoint = process.env["S3_ENDPOINT"] || undefined;
+    const accessKeyId = process.env["S3_ACCESS_KEY"] || process.env["AWS_ACCESS_KEY_ID"] || "";
+    const secretAccessKey = process.env["S3_SECRET_KEY"] || process.env["AWS_SECRET_ACCESS_KEY"] || "";
     this.client =
       client ??
       new S3Client({
         region: process.env["S3_REGION"] ?? "us-east-1",
         ...(endpoint ? { endpoint } : {}),
+        ...(accessKeyId && secretAccessKey ? { credentials: { accessKeyId, secretAccessKey } } : {}),
         forcePathStyle: Boolean(endpoint),
       });
   }

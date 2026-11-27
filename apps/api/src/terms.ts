@@ -2,11 +2,13 @@
 // and EIP-712 signature collection. No funded chain state is created here;
 // funding happens only through the wallet/relayer with both signatures.
 import { randomBytes } from "node:crypto";
-import { recoverTypedDataAddress, type Address, type Hash } from "viem";
+import { keccak256, recoverTypedDataAddress, stringToHex, type Address, type Hash } from "viem";
 import {
   quoteFee,
   normalSettlement,
   catastrophicSplit,
+  minPrincipalUnits,
+  findKnownToken,
   type FeeAllocationBps,
 } from "@midman/shared";
 
@@ -38,6 +40,8 @@ export interface DraftTermsInput {
   readonly hub: Address;
   readonly token: Address;
   readonly chainId: number;
+  readonly tokenSymbol?: string;
+  readonly tokenDecimals?: number;
   readonly fundingDays?: number;
   /** Optional readiness attestation commitment; defaults to the zero hash
    * (only valid with a no-readiness policy — the contract enforces this). */
@@ -70,8 +74,12 @@ function asAddress(value: string, field: string): Address {
 
 /** Build canonical terms; throws on any policy/economic violation. */
 export function buildCanonicalTerms(input: DraftTermsInput, nowSeconds: number): CanonicalTerms {
+  const known = findKnownToken(input.chainId, input.token);
+  const decimals = input.tokenDecimals ?? known?.decimals ?? 6;
+  const symbol = input.tokenSymbol ?? known?.symbol ?? "USDC";
   const principal = BigInt(input.principalUnits);
-  if (principal < 5_000_000n) throw new Error("Below 5 USDC minimum principal");
+  const minPrincipal = minPrincipalUnits(decimals);
+  if (principal < minPrincipal) throw new Error(`Below 5 ${symbol} minimum principal`);
   if (![0, 5_000, 10_000].includes(input.buyerFeeBps)) throw new Error("Unsupported fee allocation");
   const minInspection = CATEGORY_MINIMUMS[input.category];
   if (minInspection === undefined) throw new Error("Unknown category");
@@ -82,9 +90,16 @@ export function buildCanonicalTerms(input: DraftTermsInput, nowSeconds: number):
     throw new Error("Inspection violates category minimum or 14d maximum");
   }
   const duration = input.deliverySeconds + input.inspectionSeconds;
-  const quoted = quoteFee(principal, duration); // locked CEIL rule, shared with contracts
+  const quoted = quoteFee(principal, duration, decimals); // locked CEIL rule, shared with contracts
   const prepaid = (quoted * BigInt(input.buyerFeeBps)) / 10_000n;
   const fundingDays = input.fundingDays ?? 7;
+  const zeroHash = "0x0000000000000000000000000000000000000000000000000000000000000000";
+  const readinessConsentHash =
+    duration <= 10_800
+      ? input.readinessConsentHash && input.readinessConsentHash !== zeroHash
+        ? input.readinessConsentHash
+        : keccak256(stringToHex("MIDMAN.READINESS.CONSENT.v1"))
+      : (input.readinessConsentHash ?? zeroHash);
   return {
     dealId: hex32(),
     buyer: asAddress(input.buyer, "buyer"),
@@ -94,6 +109,8 @@ export function buildCanonicalTerms(input: DraftTermsInput, nowSeconds: number):
     buyerBondRefund: asAddress(input.buyerBondRefund ?? input.buyer, "buyerBondRefund"),
     sellerBondRefund: asAddress(input.sellerBondRefund ?? input.seller, "sellerBondRefund"),
     token: asAddress(input.token, "token"),
+    tokenSymbol: symbol,
+    tokenDecimals: String(decimals),
     hub: asAddress(input.hub, "hub"),
     principalUnits: principal.toString(),
     quotedFeeUnits: quoted.toString(),
@@ -106,7 +123,7 @@ export function buildCanonicalTerms(input: DraftTermsInput, nowSeconds: number):
     category: input.category,
     agreementHash: input.agreementHash,
     fundingDeadline: String(nowSeconds + fundingDays * 86_400),
-    readinessConsentHash: input.readinessConsentHash ?? "0x0000000000000000000000000000000000000000000000000000000000000000",
+    readinessConsentHash,
     nonce: hex32(),
     salt: hex32(),
     chainId: String(input.chainId),
@@ -176,12 +193,14 @@ export function previewSettlement(params: {
   quotedFeeUnits: string;
   buyerFeeBps: FeeAllocationBps;
   sellerAwardUnits: string;
+  tokenDecimals?: number;
 }): Record<string, string> {
   const result = normalSettlement(
     BigInt(params.principalUnits),
     BigInt(params.quotedFeeUnits),
     BigInt(params.sellerAwardUnits),
     params.buyerFeeBps,
+    params.tokenDecimals ?? 6,
   );
   return {
     prepaidBuyerFee: result.prepaidBuyerFee.toString(),

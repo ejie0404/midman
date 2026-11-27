@@ -244,9 +244,20 @@ export async function proposeSettlement(
     throw httpError(400, "proposerSignature (over the settlement envelope) is required");
   }
 
-  const chainId = input.chainId ?? ctx?.chainId ?? Number(process.env["CHAIN_ID"] ?? "8453");
+  // Server configuration is authoritative for the signature domain; a client
+  // value is only a fallback and must agree with it when both are present.
+  const serverChainId = ctx?.chainId ?? null;
+  if (serverChainId !== null && input.chainId !== undefined && input.chainId !== serverChainId) {
+    throw httpError(400, "chainId does not match the configured chain");
+  }
+  const chainId =
+    serverChainId ?? input.chainId ?? Number(process.env["BASE_CHAIN_ID"] ?? process.env["CHAIN_ID"] ?? "8453");
   if (!Number.isInteger(chainId) || (chainId as number) <= 0) throw httpError(400, "Invalid chainId");
-  const hub = input.hub ?? (ctx?.hub as string | undefined) ?? process.env["HUB_ADDRESS"] ?? "";
+  const serverHub = (ctx?.hub as string | undefined) ?? null;
+  if (serverHub !== null && input.hub !== undefined && input.hub.toLowerCase() !== serverHub.toLowerCase()) {
+    throw httpError(400, "hub does not match the configured hub");
+  }
+  const hub = serverHub ?? input.hub ?? process.env["HUB_ADDRESS"] ?? "";
   if (!ADDRESS_RE.test(hub)) throw httpError(400, "hub required (chainId + hub bind the settlement signature)");
 
   // Durable id allocation: two instances cannot mint the same proposal id.

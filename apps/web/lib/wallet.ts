@@ -1,4 +1,4 @@
-// Wallet helpers (viem 2.9.0). Base chain, the user's selected EIP-1193 wallet (lib/providers.ts).
+// Wallet helpers (viem 2.9.0). Multi-chain EVM support with the user's selected EIP-1193 wallet.
 // All money stays bigint/strings; signatures match the API/contract typed data.
 
 import {
@@ -13,8 +13,8 @@ import {
   type Chain,
   type TransactionReceipt,
 } from "viem";
-import { base } from "viem/chains";
-import { HUB_ABI, TYPES as EIP712_TYPES, buildDomain } from "@midman/chain";
+import { getChainMetadata } from "@midman/shared";
+import { HUB_ABI, TYPES as EIP712_TYPES, buildDomain, chainForId } from "@midman/chain";
 import { getActiveProvider } from "./providers.ts";
 
 declare global {
@@ -41,10 +41,38 @@ export const USDC_ADDRESS = (
   "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 ) as Address;
 
-const baseChain: Chain = CHAIN_ID === base.id ? base : { ...base, id: CHAIN_ID };
+function parseRpcUrlsByChain(): Record<string, string> {
+  const raw = typeof process !== "undefined" ? process.env["NEXT_PUBLIC_RPC_URLS_JSON"] : undefined;
+  if (!raw || raw.trim() === "") return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, string>)
+      : {};
+  } catch {
+    return {};
+  }
+}
 
-export function getPublicClient() {
-  return createPublicClient({ chain: baseChain, transport: http(RPC_URL) });
+export function rpcUrlForChain(chainId: number = CHAIN_ID): string | undefined {
+  const map = parseRpcUrlsByChain();
+  const explicit = map[String(chainId)];
+  if (typeof explicit === "string" && explicit.trim() !== "") return explicit.trim();
+  if (chainId === CHAIN_ID) return RPC_URL;
+  return undefined;
+}
+
+export function resolveChain(chainId?: number): Chain {
+  return chainForId(chainId ?? CHAIN_ID);
+}
+
+export function getPublicClient(chainId?: number) {
+  const id = chainId ?? CHAIN_ID;
+  const url = rpcUrlForChain(id);
+  return createPublicClient({
+    chain: resolveChain(id),
+    transport: url ? http(url) : http(),
+  });
 }
 
 /** The wallet the user picked (lib/providers.ts), falling back to window.ethereum. */
@@ -52,9 +80,9 @@ function requireEthereum() {
   return getActiveProvider();
 }
 
-export function getWalletClient() {
+export function getWalletClient(chainId?: number) {
   const ethereum = requireEthereum();
-  return createWalletClient({ chain: baseChain, transport: custom(ethereum) });
+  return createWalletClient({ chain: resolveChain(chainId), transport: custom(ethereum) });
 }
 
 /** Connected wallet address. */
@@ -68,10 +96,11 @@ export async function getAccount(): Promise<Address> {
 
 /** Throw unless the wallet is on the expected chain. */
 export async function ensureChain(expectedChainId: number): Promise<void> {
-  const client = getWalletClient();
+  const client = getWalletClient(expectedChainId);
   const actual = await client.getChainId();
   if (actual !== expectedChainId) {
-    throw new Error(`Wrong network: wallet is on chain ${actual}, expected ${expectedChainId}`);
+    const expectedName = getChainMetadata(expectedChainId)?.name ?? `chain ${expectedChainId}`;
+    throw new Error(`Wrong network: wallet is on chain ${actual}, expected ${expectedName} (${expectedChainId})`);
   }
 }
 
@@ -200,15 +229,16 @@ export async function signDeliver(hub: Address, chainId: number, intent: Deliver
 // ---- Direct (relayer-free) transaction submission ----
 
 /** Send a raw transaction from the connected wallet. Returns the tx hash (pending, NOT included). */
-export async function sendDirect(to: Address, data: Hash | `0x${string}`): Promise<Hash> {
+export async function sendDirect(to: Address, data: Hash | `0x${string}`, chainId?: number): Promise<Hash> {
   const account = await getAccount();
-  const client = getWalletClient();
-  return (await client.sendTransaction({ account, to, data, chain: baseChain })) as Hash;
+  const chain = resolveChain(chainId);
+  const client = getWalletClient(chainId);
+  return (await client.sendTransaction({ account, to, data, chain })) as Hash;
 }
 
-/** Wait for L2 inclusion receipt (still below safe/finalized — see confirmation API). */
-export async function waitForInclusion(hash: Hash): Promise<void> {
-  const publicClient = getPublicClient();
+/** Wait for inclusion receipt (still below safe/finalized — see confirmation API). */
+export async function waitForInclusion(hash: Hash, chainId?: number): Promise<void> {
+  const publicClient = getPublicClient(chainId);
   await publicClient.waitForTransactionReceipt({ hash });
 }
 
@@ -533,9 +563,9 @@ export interface ReceiptWaiter {
 /** Wait for inclusion and assert the receipt succeeded (throws TxRevertedError). */
 export async function waitForReceipt(
   hash: Hash,
-  options?: { readonly publicClient?: ReceiptWaiter },
+  options?: { readonly publicClient?: ReceiptWaiter; readonly chainId?: number },
 ): Promise<TransactionReceipt> {
-  const publicClient = (options?.publicClient ?? getPublicClient()) as ReceiptWaiter;
+  const publicClient = (options?.publicClient ?? getPublicClient(options?.chainId)) as ReceiptWaiter;
   const receipt = await publicClient.waitForTransactionReceipt({ hash });
   if (receipt.status !== "success") {
     throw new TxRevertedError(hash, receipt.status);
@@ -627,4 +657,243 @@ export async function signSettle(
       expiresAt: intent.expiresAt,
     },
   } as never)) as Hash;
+}
+
+// ---- Dispute escalation, respondent bond, evidence commitment, escape & revoke ----
+
+const ZERO_BYTES32 = `0x${"0".repeat(64)}` as Hash;
+const ZERO_ADDRESS = `0x${"0".repeat(40)}` as Address;
+
+export interface ReserveAuthTuple {
+  readonly owner: Address;
+  readonly sourceClaimId: Hash;
+  readonly amount: bigint;
+  readonly party: number;
+  readonly nonce: Hash;
+  readonly expiresAt: bigint;
+  readonly signature: Hex | Hash;
+}
+
+type Hex = `0x${string}`;
+
+export const ZERO_RESERVE_AUTH: ReserveAuthTuple = {
+  owner: ZERO_ADDRESS,
+  sourceClaimId: ZERO_BYTES32,
+  amount: 0n,
+  party: 0,
+  nonce: ZERO_BYTES32,
+  expiresAt: 0n,
+  signature: "0x",
+};
+
+export interface EscalateDisputeIntent {
+  readonly dealId: Hash;
+  readonly agreementDigest: Hash;
+  readonly actor: Address;
+  readonly collateralAmount: bigint;
+  readonly collateralSource: number;
+  readonly bondPolicyId: Hash;
+  readonly claimId: Hash;
+  readonly nonce: Hash;
+  readonly expiresAt: bigint;
+}
+
+export async function signEscalateDispute(
+  hub: Address,
+  chainId: number,
+  intent: EscalateDisputeIntent,
+): Promise<Hash> {
+  const account = await getAccount();
+  const client = getWalletClient();
+  return (await client.signTypedData({
+    account,
+    domain: buildDomain(chainId, hub),
+    types: { EscalateDispute: EIP712_TYPES.EscalateDispute },
+    primaryType: "EscalateDispute",
+    message: {
+      dealId: intent.dealId,
+      agreementDigest: intent.agreementDigest,
+      actor: intent.actor,
+      collateralAmount: intent.collateralAmount,
+      collateralSource: intent.collateralSource,
+      bondPolicyId: intent.bondPolicyId,
+      claimId: intent.claimId,
+      nonce: intent.nonce,
+      expiresAt: intent.expiresAt,
+    },
+  })) as Hash;
+}
+
+export function encodeEscalate(
+  dealId: Hash,
+  collateralAmount: bigint,
+  collateralSource: number,
+  claimId: Hash,
+  nonce: Hash,
+  expiresAt: bigint,
+  sig: Hex,
+  reserve: ReserveAuthTuple = ZERO_RESERVE_AUTH,
+): Hash {
+  return encodeFunctionData({
+    abi: HUB_ABI,
+    functionName: "escalate",
+    args: [dealId, collateralAmount, collateralSource, claimId, nonce, expiresAt, sig, reserve],
+  }) as Hash;
+}
+
+export interface PostRespondentBondIntent {
+  readonly dealId: Hash;
+  readonly agreementDigest: Hash;
+  readonly party: Address;
+  readonly amount: bigint;
+  readonly useExistingClaim: boolean;
+  readonly claimId: Hash;
+  readonly nonce: Hash;
+  readonly expiresAt: bigint;
+}
+
+export async function signPostRespondentBond(
+  hub: Address,
+  chainId: number,
+  intent: PostRespondentBondIntent,
+): Promise<Hash> {
+  const account = await getAccount();
+  const client = getWalletClient();
+  return (await client.signTypedData({
+    account,
+    domain: buildDomain(chainId, hub),
+    types: { BondIntent: EIP712_TYPES.BondIntent },
+    primaryType: "BondIntent",
+    message: {
+      dealId: intent.dealId,
+      agreementDigest: intent.agreementDigest,
+      party: intent.party,
+      amount: intent.amount,
+      useExistingClaim: intent.useExistingClaim,
+      claimId: intent.claimId,
+      nonce: intent.nonce,
+      expiresAt: intent.expiresAt,
+    },
+  })) as Hash;
+}
+
+export function encodePostRespondentBond(
+  dealId: Hash,
+  amount: bigint,
+  useExistingClaim: boolean,
+  claimId: Hash,
+  nonce: Hash,
+  expiresAt: bigint,
+  sig: Hex,
+  reserve: ReserveAuthTuple = ZERO_RESERVE_AUTH,
+): Hash {
+  return encodeFunctionData({
+    abi: HUB_ABI,
+    functionName: "postRespondentBond",
+    args: [dealId, amount, useExistingClaim, claimId, nonce, expiresAt, sig, reserve],
+  }) as Hash;
+}
+
+export interface EvidenceManifestIntent {
+  readonly dealId: Hash;
+  readonly agreementDigest: Hash;
+  readonly uploader: Address;
+  readonly sequence: number;
+  readonly prevCommitment: Hash;
+  readonly fileHashes: readonly Hash[];
+  readonly metadataCommitment: Hash;
+  readonly nonce: Hash;
+  readonly expiresAt: bigint;
+}
+
+export async function signEvidenceManifest(
+  hub: Address,
+  chainId: number,
+  intent: EvidenceManifestIntent,
+): Promise<Hash> {
+  const account = await getAccount();
+  const client = getWalletClient();
+  return (await client.signTypedData({
+    account,
+    domain: buildDomain(chainId, hub),
+    types: { EvidenceManifest: EIP712_TYPES.EvidenceManifest },
+    primaryType: "EvidenceManifest",
+    message: {
+      dealId: intent.dealId,
+      agreementDigest: intent.agreementDigest,
+      uploader: intent.uploader,
+      sequence: intent.sequence,
+      prevCommitment: intent.prevCommitment,
+      fileHashes: [...intent.fileHashes],
+      metadataCommitment: intent.metadataCommitment,
+      nonce: intent.nonce,
+      expiresAt: intent.expiresAt,
+    },
+  })) as Hash;
+}
+
+export function encodeSubmitEvidenceCommitment(
+  dealId: Hash,
+  uploader: Address,
+  sequence: number,
+  prevCommitment: Hash,
+  fileHashes: readonly Hash[],
+  metadataCommitment: Hash,
+  nonce: Hash,
+  expiresAt: bigint,
+  sig: Hex,
+): Hash {
+  return encodeFunctionData({
+    abi: HUB_ABI,
+    functionName: "submitEvidenceCommitment",
+    args: [dealId, uploader, sequence, prevCommitment, [...fileHashes], metadataCommitment, nonce, expiresAt, sig],
+  }) as Hash;
+}
+
+export function encodeCatastrophicEscape(dealId: Hash): Hash {
+  return encodeFunctionData({
+    abi: HUB_ABI,
+    functionName: "catastrophicEscape",
+    args: [dealId],
+  }) as Hash;
+}
+
+export interface RevokeTermsIntent {
+  readonly dealId: Hash;
+  readonly agreementDigest: Hash;
+  readonly revoker: Address;
+  readonly nonce: Hash;
+  readonly expiresAt: bigint;
+}
+
+export async function signRevokeTerms(hub: Address, chainId: number, intent: RevokeTermsIntent): Promise<Hash> {
+  const account = await getAccount();
+  const client = getWalletClient();
+  return (await client.signTypedData({
+    account,
+    domain: buildDomain(chainId, hub),
+    types: { RevokeTerms: EIP712_TYPES.RevokeTerms },
+    primaryType: "RevokeTerms",
+    message: {
+      dealId: intent.dealId,
+      agreementDigest: intent.agreementDigest,
+      revoker: intent.revoker,
+      nonce: intent.nonce,
+      expiresAt: intent.expiresAt,
+    },
+  })) as Hash;
+}
+
+export function encodeRevokeUnfundedTerms(
+  fullTerms: Record<string, unknown>,
+  revoker: Address,
+  nonce: Hash,
+  expiresAt: bigint,
+  sig: Hex,
+): Hash {
+  return encodeFunctionData({
+    abi: HUB_ABI,
+    functionName: "revokeUnfundedTerms",
+    args: [fullTerms as never, revoker, nonce, expiresAt, sig],
+  }) as Hash;
 }

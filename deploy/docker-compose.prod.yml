@@ -1,0 +1,230 @@
+# Production stack for a single VPS (Ubuntu 24.04, 2 vCPU / 4 GB RAM).
+#
+# Traffic: browser -> Cloudflare (proxied DNS, TLS to edge) -> Caddy :443 on the VPS
+#          -> web (Next standalone, :3000) for "/", api (:3001) for "/api/*".
+#
+# Run from deploy/ so compose picks up deploy/.env for ${...} interpolation:
+#   cd deploy && docker compose -f docker-compose.prod.yml up -d
+#
+# Images are built and pushed to GHCR by CI. Pin MIDMAN_TAG to an immutable tag
+# (git sha) in deploy/.env rather than running on "latest".
+name: midman
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging: *logging
+
+x-app-env: &app-env
+  env_file: .env
+
+services:
+  caddy:
+    <<: *hardening
+    image: caddy:2.8
+    cpus: "0.25"
+    mem_limit: 128m
+    depends_on:
+      - web
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      MIDMAN_DOMAIN: ${MIDMAN_DOMAIN:?set MIDMAN_DOMAIN in deploy/.env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge
+
+  web:
+    <<: *hardening
+    image: ghcr.io/ejie0404/midman-web:${MIDMAN_TAG:-latest}
+    cpus: "0.50"
+    mem_limit: 384m
+    read_only: true
+    tmpfs:
+      - /tmp
+      # Next writes ISR / image-optimizer cache under .next/cache at runtime
+      # (standalone keeps the monorepo layout, so the app lives in apps/web).
+      - /app/apps/web/.next/cache
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      NEXT_TELEMETRY_DISABLED: "1"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - edge
+
+  api:
+    <<: [*hardening, *app-env]
+    image: ghcr.io/ejie0404/midman-api:${MIDMAN_TAG:-latest}
+    cpus: "0.50"
+    mem_limit: 384m
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      MIDMAN_RUN_MIGRATIONS: "0"
+      # Caddy sits on the fixed edge subnet; only it may set client IP headers.
+      TRUST_PROXY: 172.28.0.0/24
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+      - egress
+
+  worker:
+    <<: [*hardening, *app-env]
+    image: ghcr.io/ejie0404/midman-worker:${MIDMAN_TAG:-latest}
+    cpus: "0.35"
+    mem_limit: 320m
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      NODE_ENV: production
+      # Persist the daily sponsorship spend so a restart cannot reset the cap.
+      SPONSOR_BUDGET_FILE: /var/lib/midman/sponsor-budget.json
+    volumes:
+      - worker_state:/var/lib/midman
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+      - egress
+
+  migrate:
+    <<: [*hardening, *app-env]
+    image: ghcr.io/ejie0404/midman-api:${MIDMAN_TAG:-latest}
+    command: ["node", "dist/db/migrate.js"]
+    # One-shot: runs on every `up` (api/worker wait on service_completed_successfully)
+    # and exits 0 when migrations are applied.
+    restart: "no"
+    cpus: "0.40"
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      NODE_ENV: production
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+
+  postgres:
+    <<: *hardening
+    image: postgres:16.4
+    cpus: "0.50"
+    mem_limit: 640m
+    # No published ports: reachable only on the internal network.
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in deploy/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in deploy/.env}
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - internal
+
+  clamav:
+    <<: *hardening
+    image: clamav/clamav:1.4
+    cpus: "0.35"
+    mem_limit: 1536m
+    environment:
+      # Keep signature updates & multithreaded scan bursts well within VPS CPU limits.
+      FRESHCLAM_CHECKS: "1"
+      CLAMD_CONF_MaxThreads: "2"
+    # No published ports. Egress is needed so freshclam can pull signature updates;
+    # nothing can connect inbound from outside the host.
+    volumes:
+      - clamav_db:/var/lib/clamav
+    healthcheck:
+      # Ships with the clamav/clamav image; checks clamd responds and signatures loaded.
+      test: ["CMD", "/usr/local/bin/check-clamav"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+      # First boot downloads the signature database; allow several minutes.
+      start_period: 300s
+    networks:
+      - internal
+      - egress
+
+volumes:
+  caddy_data:
+  caddy_config:
+  postgres_data:
+  clamav_db:
+  worker_state:
+
+networks:
+  # Public-facing: Caddy, web, api. Fixed subnet so the API can trust Caddy
+  # via TRUST_PROXY=172.28.0.0/24.
+  edge:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  # No route to the internet or host. Database and scanner traffic only.
+  internal:
+    internal: true
+  # Outbound-only (RPC, R2, ClamAV signature updates).
+  egress: {}

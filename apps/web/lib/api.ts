@@ -291,6 +291,10 @@ export interface MyDeal {
   readonly category: string | null;
   readonly principalUnits: string | null;
   readonly fundedUnits: string | null;
+  readonly chainId?: number | null;
+  readonly token?: string | null;
+  readonly tokenSymbol?: string | null;
+  readonly tokenDecimals?: number | null;
   readonly chainPhase: string | null;
 }
 

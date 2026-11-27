@@ -101,7 +101,8 @@ export function buildServer(options: ServerOptions = {}) {
 
   app.get("/health", async () => ({
     ok: true,
-    degraded: config.databaseUrl === null || config.redisUrl === null || !deps.rpcConfigured || !deps.hub,
+    // Redis is not used by the API, so it does not count toward degraded.
+    degraded: config.databaseUrl === null || !deps.rpcConfigured || !deps.hub,
     chainId: config.chainId,
     rpc: deps.rpcConfigured,
     hub: deps.hub,

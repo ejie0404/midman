@@ -75,20 +75,6 @@ library HubDispute {
 
     /// @notice Direct caller authenticated by chain, else EIP-712 auth with
     /// unused nonce and unexpired deadline. Relayers gain no authority.
-    function authOrDirect(
-        HubState storage s,
-        address actor,
-        bytes32 digest,
-        bytes memory sig,
-        bytes32 nonce,
-        uint64 expiresAt
-    ) internal {
-        if (msg.sender == actor) return;
-        require(now_() < expiresAt, Expired());
-        require(!s.usedActionNonce[nonce], BadNonce());
-        s.usedActionNonce[nonce] = true;
-    }
-
     function authOrDirectSig(
         HubState storage s,
         bytes32 domainSep,
@@ -157,11 +143,17 @@ library HubDispute {
         uint80 answeredInRound;
     }
 
-    /// @notice Strict latest-round read. Any staticcall failure, short/wrong
-    /// return, zero round id, round inconsistency, zero/future startedAt or
-    /// zero/future updatedAt yields ok=false (feed state UNKNOWN).
+    /// @notice Strict latest-round read. When sequencerFeed == address(0)
+    /// (non-sequencer chains), returns ok=true, up=true. Otherwise any
+    /// staticcall failure or malformed/inconsistent round yields ok=false.
     function readFeed(MidmanPolicies pol) internal view returns (FeedStatus memory fs) {
-        (bool success, bytes memory ret) = pol.sequencerFeed().staticcall(abi.encodeWithSignature("latestRoundData()"));
+        address feed = pol.sequencerFeed();
+        if (feed == address(0)) {
+            fs.ok = true;
+            fs.up = true;
+            return fs;
+        }
+        (bool success, bytes memory ret) = feed.staticcall(abi.encodeWithSignature("latestRoundData()"));
         if (!success || ret.length != 160) return fs;
         (uint80 rid, int256 ans, uint256 startedAt, uint256 updatedAt, uint80 air) =
             abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
@@ -192,12 +184,13 @@ library HubDispute {
     /// [prevDownStart, latestStart]. Otherwise has=false. A missing prior round
     /// (all-zero data) is benign "none", not malformed.
     function liveTrailing(MidmanPolicies pol) internal view returns (bool ok, bool has, uint64 s, uint64 e) {
+        address feed = pol.sequencerFeed();
+        if (feed == address(0)) return (true, false, 0, 0);
         FeedStatus memory fs = readFeed(pol);
         if (!fs.ok) return (false, false, 0, 0);
         if (!fs.up) return (true, true, fs.startedAt, now_());
-        (bool ok2, bytes memory ret2) = pol.sequencerFeed().staticcall(
-            abi.encodeWithSignature("getRoundData(uint80)", fs.answeredInRound - 1)
-        );
+        (bool ok2, bytes memory ret2) =
+            feed.staticcall(abi.encodeWithSignature("getRoundData(uint80)", fs.answeredInRound - 1));
         if (!ok2 || ret2.length != 160) return (false, false, 0, 0);
         (uint80 prid, int256 pans, uint256 pstart,, uint80 pair) =
             abi.decode(ret2, (uint80, int256, uint256, uint256, uint80));
@@ -459,12 +452,18 @@ library HubDispute {
         // recipient validation this is unreachable, but dropping it here
         // would convert owed funds into rescuable "excess".
         require(recipient != address(0), BadTerms());
+        address token = s.deals[dealId].token;
+        if (token == address(0)) token = s.primaryToken;
         bytes32 id = claimIdOf(dealId, kind);
         Claim storage c = s.claims[id];
-        if (c.recipient == address(0)) c.recipient = recipient;
-        require(c.recipient == recipient, BadTerms());
+        if (c.recipient == address(0)) {
+            c.recipient = recipient;
+            c.token = token;
+        }
+        require(c.recipient == recipient && (c.token == token || c.token == address(0)), BadTerms());
         c.amount += amount;
-        s.ledger.claims += amount;
+        s.tokenLedgers[token].claims += amount;
+        if (token == s.primaryToken) s.ledger.claims += amount;
         emit Claimed(dealId, kind, recipient, c.amount);
     }
 
@@ -488,8 +487,13 @@ library HubDispute {
         uint256 sellerPF = sellerAward - sFee;
         uint256 funded = d.principal + d.prepaidBuyerFee;
 
-        s.ledger.escrow -= funded;
-        s.ledger.bonds -= (d.claimantBond + d.respondentBond);
+        address token = d.token == address(0) ? s.primaryToken : d.token;
+        s.tokenLedgers[token].escrow -= funded;
+        s.tokenLedgers[token].bonds -= (d.claimantBond + d.respondentBond);
+        if (token == s.primaryToken) {
+            s.ledger.escrow -= funded;
+            s.ledger.bonds -= (d.claimantBond + d.respondentBond);
+        }
         d.phase = MidmanDK.PH_SETTLED;
         d.rulingQueued = false;
 
@@ -506,8 +510,13 @@ library HubDispute {
         Deal storage d = s.deals[dealId];
         (uint256 buyerShare, uint256 sellerShare) = Finance.catastrophicSplit(d.principal);
         uint256 funded = d.principal + d.prepaidBuyerFee;
-        s.ledger.escrow -= funded;
-        s.ledger.bonds -= (d.claimantBond + d.respondentBond);
+        address token = d.token == address(0) ? s.primaryToken : d.token;
+        s.tokenLedgers[token].escrow -= funded;
+        s.tokenLedgers[token].bonds -= (d.claimantBond + d.respondentBond);
+        if (token == s.primaryToken) {
+            s.ledger.escrow -= funded;
+            s.ledger.bonds -= (d.claimantBond + d.respondentBond);
+        }
         d.phase = MidmanDK.PH_SETTLED;
         d.rulingQueued = false;
         addClaim(s, dealId, MidmanDK.CK_BUYER_PF, d.buyerRefund, buyerShare + d.prepaidBuyerFee);
@@ -567,7 +576,7 @@ library HubDispute {
     function escalate(
         HubState storage s,
         MidmanPolicies pol,
-        IERC20 usdc,
+        IERC20 token,
         bytes32 domainSep,
         bytes32 dealId,
         uint256 collateralAmount,
@@ -591,7 +600,8 @@ library HubDispute {
             require(now_() >= ne && now_() < ee && now_() < cutoff, BadPhase());
         }
         (, , uint256 requiredClaimant,) = pol.bondPolicies(d.bondPolicyId);
-        require(collateralAmount == requiredClaimant && collateralAmount >= Finance.MIN_BOND, BadTerms());
+        uint8 dec = d.tokenDecimals == 0 ? 6 : d.tokenDecimals;
+        require(collateralAmount == requiredClaimant && collateralAmount >= Finance.minBond(dec), BadTerms());
         if (!(msg.sender == d.buyer && collateralSource == 0 && sig.length == 0)) {
             require(now_() < expiresAt, Expired());
             require(!s.usedActionNonce[nonce], BadNonce());
@@ -616,8 +626,10 @@ library HubDispute {
         d.claimantBond = collateralAmount;
         transition(s, dealId, MidmanDK.PH_EVIDENCE);
         if (collateralSource == 0) {
-            usdc.safeTransferFrom(d.buyer, address(this), collateralAmount);
-            s.ledger.bonds += collateralAmount;
+            token.safeTransferFrom(d.buyer, address(this), collateralAmount);
+            address dealToken = d.token == address(0) ? s.primaryToken : d.token;
+            s.tokenLedgers[dealToken].bonds += collateralAmount;
+            if (dealToken == s.primaryToken) s.ledger.bonds += collateralAmount;
         } else {
             reserveClaim(s, domainSep, dealId, d.termsHash, claimId, collateralAmount, d.buyerBondRefund, 0, reserve);
         }
@@ -664,10 +676,18 @@ library HubDispute {
         );
         verify(auth.owner, typedDigest(domainSep, structHash), auth.signature);
         Claim storage c = s.claims[claimId];
+        address dealToken = s.deals[dealId].token;
+        if (dealToken == address(0)) dealToken = s.primaryToken;
+        address claimToken = c.token == address(0) ? s.primaryToken : c.token;
+        require(claimToken == dealToken, BadTerms());
         require(c.recipient == auth.owner && c.amount >= amount, BadTerms());
         c.amount -= amount;
-        s.ledger.claims -= amount;
-        s.ledger.bonds += amount;
+        s.tokenLedgers[dealToken].claims -= amount;
+        s.tokenLedgers[dealToken].bonds += amount;
+        if (dealToken == s.primaryToken) {
+            s.ledger.claims -= amount;
+            s.ledger.bonds += amount;
+        }
     }
 
     // ================= T12 lapse (L-NONE) =================
@@ -689,7 +709,7 @@ library HubDispute {
     function postRespondentBond(
         HubState storage s,
         MidmanPolicies pol,
-        IERC20 usdc,
+        IERC20 token,
         bytes32 domainSep,
         bytes32 dealId,
         uint256 amount,
@@ -711,7 +731,8 @@ library HubDispute {
         }
         require(d.respondentBond == 0, BadTerms());
         (, , , uint256 requiredRespondent) = pol.bondPolicies(d.bondPolicyId);
-        require(amount == requiredRespondent && amount >= Finance.MIN_BOND, BadTerms());
+        uint8 dec = d.tokenDecimals == 0 ? 6 : d.tokenDecimals;
+        require(amount == requiredRespondent && amount >= Finance.minBond(dec), BadTerms());
         if (!(msg.sender == d.seller && !useExistingClaim && sig.length == 0)) {
             require(now_() < expiresAt, Expired());
             require(!s.usedActionNonce[nonce], BadNonce());
@@ -734,8 +755,10 @@ library HubDispute {
         d.respondentBond = amount;
         invalidateOffers(s, dealId);
         if (!useExistingClaim) {
-            usdc.safeTransferFrom(d.seller, address(this), amount);
-            s.ledger.bonds += amount;
+            token.safeTransferFrom(d.seller, address(this), amount);
+            address dealToken = d.token == address(0) ? s.primaryToken : d.token;
+            s.tokenLedgers[dealToken].bonds += amount;
+            if (dealToken == s.primaryToken) s.ledger.bonds += amount;
         } else {
             reserveClaim(s, domainSep, dealId, d.termsHash, claimId, amount, d.sellerBondRefund, 1, reserve);
         }
@@ -1042,7 +1065,7 @@ library HubDispute {
         settleNormal(s, dealId, 0, 0, 0, MidmanDK.OUT_NON_DELIVERY);
     }
 
-    // ================= T05 buyer release (L-NORMAL S=P, bonds refunded) =================
+    // ================= T05 buyer release (L-NORMAL S=P; forfeits claimant bond during panel review) =================
     function approveSeller(
         HubState storage s,
         MidmanPolicies pol,
@@ -1055,15 +1078,19 @@ library HubDispute {
     ) external {
         Deal storage d = active(s, dealId);
         normalize(s, pol, dealId);
+        require(d.phase != MidmanDK.PH_RULING_PENDING, BadPhase());
         bytes32 structHash = keccak256(
             abi.encode(MidmanDK.APPROVE_TYPEHASH, dealId, d.termsHash, d.buyer, terminalPolicyVersion, nonce, expiresAt)
         );
         authOrDirectSig(s, domainSep, d.buyer, structHash, sig, nonce, expiresAt);
+        uint256 buyerCost = (d.phase == MidmanDK.PH_PRIMARY_REVIEW || d.phase == MidmanDK.PH_FALLBACK_REVIEW)
+            ? d.claimantBond
+            : 0;
         invalidateOffers(s, dealId);
-        settleNormal(s, dealId, d.principal, 0, 0, MidmanDK.OUT_RELEASE);
+        settleNormal(s, dealId, d.principal, buyerCost, 0, MidmanDK.OUT_RELEASE);
     }
 
-    // ================= T06 seller refund (L-NORMAL S=0, bonds refunded) =================
+    // ================= T06 seller refund (L-NORMAL S=0; forfeits respondent bond during panel review) =================
     function refundBuyer(
         HubState storage s,
         MidmanPolicies pol,
@@ -1076,12 +1103,16 @@ library HubDispute {
     ) external {
         Deal storage d = active(s, dealId);
         normalize(s, pol, dealId);
+        require(d.phase != MidmanDK.PH_RULING_PENDING, BadPhase());
         bytes32 structHash = keccak256(
             abi.encode(MidmanDK.REFUND_TYPEHASH, dealId, d.termsHash, d.seller, terminalPolicyVersion, nonce, expiresAt)
         );
         authOrDirectSig(s, domainSep, d.seller, structHash, sig, nonce, expiresAt);
+        uint256 sellerCost = (d.phase == MidmanDK.PH_PRIMARY_REVIEW || d.phase == MidmanDK.PH_FALLBACK_REVIEW)
+            ? d.respondentBond
+            : 0;
         invalidateOffers(s, dealId);
-        settleNormal(s, dealId, 0, 0, 0, MidmanDK.OUT_REFUND);
+        settleNormal(s, dealId, 0, 0, sellerCost, MidmanDK.OUT_REFUND);
     }
 
     // ================= T07 mutual settlement (bilateral bounded bonds) =================

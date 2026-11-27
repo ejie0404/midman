@@ -30,8 +30,16 @@ import {
 } from "./chainActions.js";
 import { buildFundingBundle, storeDealSignature } from "./funding.js";
 import { dealParty } from "./evidence/access.js";
-import { resolveDraftBinding } from "./dealsMeta.js";
+import { resolveDraftBinding, buildDealDefaults, type TokenDefault } from "./dealsMeta.js";
 import { requestAdmission } from "./admission/service.js";
+
+export interface ChainRuntime {
+  readonly chainId: number;
+  readonly hub: Address;
+  readonly reader: ChainReader | null;
+  readonly indexer: Indexer | null;
+  readonly tokens: readonly TokenDefault[];
+}
 
 export interface RouteDeps {
   readonly store: Store;
@@ -41,13 +49,14 @@ export interface RouteDeps {
   readonly usdc: Address;
   readonly chainId: number | null;
   readonly rpcConfigured: boolean;
+  readonly chains?: ReadonlyMap<number, ChainRuntime>;
 }
 
 export function buildDeps(store: Store): RouteDeps {
   const config = loadConfig();
   const hub = (process.env["HUB_ADDRESS"] ?? "") as Address;
   const hasHub = /^0x[0-9a-fA-F]{40}$/.test(hub);
-  const reader = config.rpcUrls.length > 0 ? createViemReader(config.rpcUrls) : null;
+  const reader = config.rpcUrls.length > 0 ? createViemReader(config.rpcUrls, config.chainId ?? undefined) : null;
   const indexer =
     reader && hasHub
       ? new Indexer(reader, store, {
@@ -55,6 +64,44 @@ export function buildDeps(store: Store): RouteDeps {
           fromBlock: BigInt(process.env["INDEXER_FROM_BLOCK"] ?? "0"),
         })
       : null;
+
+  const chains = new Map<number, ChainRuntime>();
+  try {
+    const defaults = buildDealDefaults();
+    for (const chain of defaults.chains ?? []) {
+      const rpcUrls =
+        chain.rpcUrls && chain.rpcUrls.length > 0
+          ? [...chain.rpcUrls]
+          : chain.chainId === config.chainId
+            ? config.rpcUrls
+            : [];
+      const chainReader =
+        chain.chainId === config.chainId && reader
+          ? reader
+          : rpcUrls.length > 0
+            ? createViemReader(rpcUrls, chain.chainId)
+            : null;
+      const chainIndexer =
+        chainReader && chain.hub === hub && indexer
+          ? indexer
+          : chainReader
+            ? new Indexer(chainReader, store, {
+                hub: chain.hub as Address,
+                fromBlock: BigInt(process.env["INDEXER_FROM_BLOCK"] ?? "0"),
+              })
+            : null;
+      chains.set(chain.chainId, {
+        chainId: chain.chainId,
+        hub: chain.hub as Address,
+        reader: chainReader,
+        indexer: chainIndexer,
+        tokens: chain.tokens,
+      });
+    }
+  } catch {
+    // Unconfigured env in tests/dev falls back cleanly to single-chain deps.
+  }
+
   return {
     store,
     reader,
@@ -62,8 +109,24 @@ export function buildDeps(store: Store): RouteDeps {
     hub: hasHub ? hub : null,
     usdc: config.usdcAddress as Address,
     chainId: config.chainId,
-    rpcConfigured: config.rpcUrls.length > 0,
+    rpcConfigured: config.rpcUrls.length > 0 || [...chains.values()].some((c) => c.reader !== null),
+    chains,
   };
+}
+
+export function runtimeForTerms(
+  deps: RouteDeps,
+  terms: Record<string, string> | undefined | null,
+): { reader: ChainReader | null; hub: Address | null; chainId: number | null; token: Address } {
+  const rawChain = terms?.["chainId"];
+  const parsedChain = rawChain ? Number(rawChain) : NaN;
+  const matched = Number.isInteger(parsedChain) ? deps.chains?.get(parsedChain) : undefined;
+  const chainId = matched?.chainId ?? deps.chainId;
+  const hub = matched?.hub ?? deps.hub;
+  const reader = matched?.reader ?? deps.reader;
+  const token =
+    terms?.["token"] && /^0x[0-9a-fA-F]{40}$/.test(terms["token"]) ? (terms["token"] as Address) : deps.usdc;
+  return { reader, hub, chainId, token };
 }
 
 const asHash = (value: string, field: string): Hash => {
@@ -269,11 +332,14 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     if (!draft) return reply.code(404).send(bad("Draft not found"));
     try {
       const terms = draft.terms as CanonicalTerms;
+      const parsedDec = Number(terms["tokenDecimals"] ?? "6");
+      const tokenDecimals = Number.isInteger(parsedDec) && parsedDec >= 6 && parsedDec <= 18 ? parsedDec : 6;
       const preview = previewSettlement({
         principalUnits: terms["principalUnits"]!,
         quotedFeeUnits: terms["quotedFeeUnits"]!,
         buyerFeeBps: Number(terms["buyerFeeBps"]) as FeeAllocationBps,
         sellerAwardUnits: request.query["sellerAward"] ?? terms["principalUnits"]!,
+        tokenDecimals,
       });
       return { ...preview, source: "offchain-preview" };
     } catch (error) {
@@ -284,10 +350,12 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   // ---- Chain-first deal reads ----
   app.get<{ Params: { dealId: string } }>("/deals/:dealId/status", async (request, reply) => {
     const dealId = request.params.dealId;
+    const draft = await deps.store.getDraftByDeal(dealId);
+    const rt = runtimeForTerms(deps, draft?.terms);
     let chain: Record<string, bigint | string | boolean | number> | null = null;
-    if (deps.reader && deps.hub) {
+    if (rt.reader && rt.hub) {
       try {
-        chain = await deps.reader.getDeal(deps.hub, asHash(dealId, "dealId"));
+        chain = await rt.reader.getDeal(rt.hub, asHash(dealId, "dealId"));
       } catch {
         chain = null;
       }
@@ -306,7 +374,6 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
         events: events.length,
       };
     }
-    const draft = await deps.store.getDraftByDeal(dealId);
     if (draft) {
       // Without the auth guard (legacy/no-enforcement mode) the projection is
       // returned as before. With guards registered, `request.session` is
@@ -321,7 +388,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
         if (draft.creatorWallet && draft.creatorWallet.toLowerCase() === want) authorized = true;
         else if ((draft.terms["buyer"] ?? "").toLowerCase() === want && (draft.terms["buyer"] ?? "") !== "") authorized = true;
         else if ((draft.terms["seller"] ?? "").toLowerCase() === want && (draft.terms["seller"] ?? "") !== "") authorized = true;
-        else if (deps.reader && deps.hub) authorized = (await dealParty(deps.store, deps.reader, deps.hub, dealId, wallet)) !== null;
+        else if (rt.reader && rt.hub) authorized = (await dealParty(deps.store, rt.reader, rt.hub, dealId, wallet)) !== null;
       }
       if (authorized) return { dealId, source: "draft", status: draft.status, terms: withAgreementDigest(draft.terms) };
       return reply.code(403).send(bad("Deal contents require party authentication"));
@@ -331,11 +398,13 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   });
 
   app.get<{ Params: { dealId: string } }>("/deals/:dealId/confirmation", async (request, reply) => {
-    if (!deps.reader) return reply.code(503).send(bad("No RPC configured"));
+    const draft = await deps.store.getDraftByDeal(request.params.dealId);
+    const rt = runtimeForTerms(deps, draft?.terms);
+    if (!rt.reader) return reply.code(503).send(bad("No RPC configured"));
     try {
       const [safe, finalized] = await Promise.all([
-        deps.reader.getBlockByTag("safe"),
-        deps.reader.getBlockByTag("finalized"),
+        rt.reader.getBlockByTag("safe"),
+        rt.reader.getBlockByTag("finalized"),
       ]);
       const events = await deps.store.getEventsByDeal(request.params.dealId);
       const latest = events.length > 0 ? events[events.length - 1]! : null;
@@ -357,17 +426,18 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   });
 
   app.get<{ Params: { dealId: string } }>("/deals/:dealId/recovery", async (request, reply) => {
-    if (!deps.hub || deps.chainId === null) return reply.code(503).send(bad("Deployment not configured"));
     const dealId = request.params.dealId;
     const draft = await deps.store.getDraftByDeal(dealId);
+    const rt = runtimeForTerms(deps, draft?.terms);
+    if (!rt.hub || rt.chainId === null) return reply.code(503).send(bad("Deployment not configured"));
     const events = await deps.store.getEventsByDeal(dealId);
     const txs = [...new Set(events.map((e) => e.txHash as `0x${string}`))];
-    const tip = deps.hub ? await deps.store.getTip(deps.hub) : null;
+    const tip = rt.hub ? await deps.store.getTip(rt.hub) : null;
     const zero = "0x0000000000000000000000000000000000000000000000000000000000000000";
     return buildRecoveryPackage({
-      chainId: deps.chainId,
-      hub: deps.hub,
-      usdc: deps.usdc,
+      chainId: rt.chainId,
+      hub: rt.hub,
+      usdc: rt.token,
       dealId: asHash(dealId, "dealId"),
       agreementDigest: (draft ? (withAgreementDigest(draft.terms)["agreementDigest"] as `0x${string}` | undefined) : undefined) ?? (zero as `0x${string}`),
       canonicalTerms: draft?.terms ?? {},
@@ -529,7 +599,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const { idempotencyKey, sigBuyer, sigSeller, pay, allowance, admission, readiness } = payload;
       try {
         const terms = draft.terms as CanonicalTerms;
-        const hub = (deps.hub ?? terms["hub"]!) as Address;
+        const rt = runtimeForTerms(deps, terms);
+        const hub = (rt.hub ?? terms["hub"]!) as Address;
         const { fullTerms } = buildFullTerms(terms, hub);
         const data = buildFundCalldata({
           fullTerms,
@@ -544,7 +615,12 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
           idempotencyKey,
           queue: "relay",
           action: "fund",
-          params: { dealId: draft.dealId, data },
+          params: {
+            dealId: draft.dealId,
+            data,
+            ...(rt.chainId !== null ? { chainId: rt.chainId } : {}),
+            ...(hub ? { hub } : {}),
+          },
           status: "queued",
           attempts: 0,
           txHash: null,
@@ -566,11 +642,12 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   app.get<{ Params: { id: string } }>("/drafts/:id/funding-status", async (request, reply) => {
     const draft = await deps.store.getDraft(request.params.id);
     if (!draft) return reply.code(404).send(bad("Draft not found"));
-    if (!deps.reader || !deps.hub || !/^0x[0-9a-fA-F]{64}$/.test(draft.dealId)) {
+    const rt = runtimeForTerms(deps, draft.terms);
+    if (!rt.reader || !rt.hub || !/^0x[0-9a-fA-F]{64}$/.test(draft.dealId)) {
       return { dealId: draft.dealId, source: "unconfigured" };
     }
     try {
-      const deal = await deps.reader.getDeal(deps.hub, draft.dealId as Hash);
+      const deal = await rt.reader.getDeal(rt.hub, draft.dealId as Hash);
       const phaseIndex = Number(deal["phase"]);
       return {
         dealId: draft.dealId,

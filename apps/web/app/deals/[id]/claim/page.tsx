@@ -12,6 +12,7 @@ import { getRecovery, relaySubmit, type RecoveryPackage } from "../../../../lib/
 import { getPublicClient, sendDirect, waitForInclusion } from "../../../../lib/wallet";
 import { CLAIM_KINDS } from "../../../../lib/deal";
 import { formatAmount } from "../../../../lib/money";
+import { dealTokenMeta } from "../../../../lib/tokenMeta";
 import { friendlyError } from "../../../../lib/errors";
 import { shortAddress } from "../../../../lib/dealPhase";
 import { useDeal } from "../../../components/useDeal";
@@ -46,6 +47,7 @@ export default function ClaimPage({ params }: { params: Promise<{ id: string }> 
   const [notice, setNotice] = useState<string | null>(null);
 
   const terms = view.terms;
+  const meta = dealTokenMeta(terms);
   const phase = chainPhaseOf(view);
   const hub = (terms?.hub ?? "") as Address;
   const dealId = view.dealId as Hash | null;
@@ -62,7 +64,7 @@ export default function ClaimPage({ params }: { params: Promise<{ id: string }> 
   const loadPayouts = useCallback(async () => {
     if (!dealId || !hub) return;
     try {
-      const client = getPublicClient();
+      const client = getPublicClient(meta.chainId);
       const rows = await Promise.all(
         CLAIM_KINDS.map(async ({ kind }) => {
           const claimId = (await client.readContract({ address: hub, abi: HUB_ABI, functionName: "claimIdOf", args: [dealId, kind] } as never)) as Hash;
@@ -74,7 +76,7 @@ export default function ClaimPage({ params }: { params: Promise<{ id: string }> 
     } catch (e) {
       setFailure(friendlyError(e));
     }
-  }, [dealId, hub]);
+  }, [dealId, hub, meta.chainId]);
 
   useEffect(() => {
     if (phase === "SETTLED") void loadPayouts();
@@ -94,15 +96,19 @@ export default function ClaimPage({ params }: { params: Promise<{ id: string }> 
   }
 
   async function relayed(action: string, params: Record<string, unknown>, message: string) {
-    await relaySubmit(`${action}-${dealId!.slice(2, 14)}-${Date.now()}`, action, { dealId, ...params });
+    await relaySubmit(`${action}-${dealId!.slice(2, 14)}-${Date.now()}`, action, {
+      dealId,
+      chainId: meta.chainId,
+      ...params,
+    });
     setNotice(message);
   }
 
   async function claimDirect(kind: number) {
     await ensureWallet();
     const data = encodeFunctionData({ abi: HUB_ABI, functionName: "claimFor", args: [dealId!, kind] } as never) as Hash;
-    const hash = await sendDirect(hub, data);
-    await waitForInclusion(hash);
+    const hash = await sendDirect(hub, data, meta.chainId);
+    await waitForInclusion(hash, meta.chainId);
     await loadPayouts();
     setNotice("Paid out.");
   }
@@ -159,7 +165,9 @@ export default function ClaimPage({ params }: { params: Promise<{ id: string }> 
                     </div>
                   </div>
                   <div className="row" style={{ gap: 10 }}>
-                    <span className="amount">{formatAmount(p.amount)} USDC</span>
+                    <span className="amount">
+                      {formatAmount(p.amount, meta.decimals)} {meta.symbol}
+                    </span>
                     <Button
                       size="sm"
                       disabled={busy !== null}

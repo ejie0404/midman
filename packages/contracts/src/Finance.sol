@@ -22,10 +22,35 @@ library Finance {
         return 200;
     }
 
+    /// @notice Decimal scaling factor from 6-decimal USD base units to `decimals` (6..18).
+    function scaleFor(uint8 decimals) internal pure returns (uint256) {
+        require(decimals >= 6 && decimals <= 18);
+        return 10 ** (decimals - 6);
+    }
+
+    function minPrincipal(uint8 decimals) internal pure returns (uint256) {
+        return MIN_PRINCIPAL * scaleFor(decimals);
+    }
+
+    function minQuotedFee(uint8 decimals) internal pure returns (uint256) {
+        return MIN_QUOTED_FEE * scaleFor(decimals);
+    }
+
+    function minBond(uint8 decimals) internal pure returns (uint256) {
+        return MIN_BOND * scaleFor(decimals);
+    }
+
     /// @notice P-01: F = max(500_000, ceil(P * rateBps / 10_000)).
     function ceilQuote(uint256 principal, uint32 durationSeconds) internal pure returns (uint256) {
         uint256 q = Math.mulDiv(principal, feeRateBps(durationSeconds), FEE_DENOMINATOR, Math.Rounding.Ceil);
         return q < MIN_QUOTED_FEE ? MIN_QUOTED_FEE : q;
+    }
+
+    /// @notice P-01 generalized for tokens with 6..18 decimals.
+    function ceilQuoteFor(uint256 principal, uint32 durationSeconds, uint8 decimals) internal pure returns (uint256) {
+        uint256 q = Math.mulDiv(principal, feeRateBps(durationSeconds), FEE_DENOMINATOR, Math.Rounding.Ceil);
+        uint256 minFee = minQuotedFee(decimals);
+        return q < minFee ? minFee : q;
     }
 
     /// @notice L-NORMAL actual fee: floor(F * S / P). Full precision, never (S/P)*F.

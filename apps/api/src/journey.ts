@@ -4,8 +4,9 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Address, Hash } from "viem";
+import { minBondUnits } from "@midman/shared";
 import { confirmationLevel, TYPES as EIP712_TYPES, type ChainReader } from "@midman/chain";
-import type { RouteDeps } from "./routes.js";
+import { runtimeForTerms, type RouteDeps } from "./routes.js";
 import { acceptanceTypedData, type CanonicalTerms } from "./terms.js";
 import { buildFullTerms, fullTermsDomain } from "./fullTerms.js";
 import {
@@ -44,6 +45,8 @@ export function registerJourneyRoutes(app: FastifyInstance, deps: RouteDeps): vo
       const principal = BigInt(terms["principalUnits"]!);
       const quoted = BigInt(terms["quotedFeeUnits"]!);
       const effectiveFeeBps = ((quoted * 10_000n) / principal).toString();
+      const dec = Number(terms["tokenDecimals"] ?? "6");
+      const bondUnits = Number.isInteger(dec) && dec >= 6 && dec <= 18 ? minBondUnits(dec).toString() : MIN_BOND_UNITS;
       return {
         dealId: terms["dealId"],
         parties: {
@@ -72,7 +75,7 @@ export function registerJourneyRoutes(app: FastifyInstance, deps: RouteDeps): vo
           oneFreeDispute: true,
           negotiationHours: NEGOTIATION_HOURS,
           escalationHours: ESCALATION_HOURS,
-          minBondUnits: MIN_BOND_UNITS,
+          minBondUnits: bondUnits,
           quorumTiers: QUORUM_TIERS_COPY,
           executionDelays: EXECUTION_DELAYS_COPY,
         },
@@ -93,7 +96,8 @@ export function registerJourneyRoutes(app: FastifyInstance, deps: RouteDeps): vo
     if (!draft) return reply.code(404).send(bad("Draft not found"));
     try {
       const terms = draft.terms as CanonicalTerms;
-      const hub = (deps.hub ?? terms["hub"]!) as Address;
+      const rt = runtimeForTerms(deps, terms);
+      const hub = (rt.hub ?? terms["hub"]!) as Address;
       const { fullTerms, agreementDigest } = buildFullTerms(terms, hub);
       reply.header("content-disposition", `attachment; filename="midman-deal-${terms["dealId"]}.json"`);
       return {
@@ -150,14 +154,15 @@ export function registerJourneyRoutes(app: FastifyInstance, deps: RouteDeps): vo
   app.post<{ Params: { id: string } }>("/drafts/:id/readiness-payload", async (request, reply) => {
     const draft = await deps.store.getDraft(request.params.id);
     if (!draft) return reply.code(404).send(bad("Draft not found"));
-    if (!deps.hub || deps.chainId === null) return reply.code(503).send(bad("Deployment not configured"));
+    const rt = runtimeForTerms(deps, draft.terms);
+    if (!rt.hub || rt.chainId === null) return reply.code(503).send(bad("Deployment not configured"));
     try {
       const terms = draft.terms as CanonicalTerms;
-      const { agreementDigest } = buildFullTerms(terms, deps.hub);
+      const { agreementDigest } = buildFullTerms(terms, rt.hub);
       const now = Math.floor(Date.now() / 1_000);
       const nonce = `0x${randomBytes(32).toString("hex")}` as Hash;
       return {
-        domain: fullTermsDomain(deps.chainId, deps.hub),
+        domain: fullTermsDomain(rt.chainId, rt.hub),
         types: READINESS_TYPES,
         primaryType: "ReadinessConsent",
         message: {

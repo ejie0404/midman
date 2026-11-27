@@ -173,10 +173,15 @@ export default function EvidenceSection({ dealId }: { dealId: string }) {
     }
   }
 
-  async function onRestoreCheck(): Promise<void> {
+  async function onRestoreCheck(fileHash?: string): Promise<void> {
+    const targetHash = fileHash ?? entries[entries.length - 1]?.fileHash;
+    if (!targetHash) {
+      setRestoreState("Upload an evidence file first to run a restore check.");
+      return;
+    }
     setRestoreState("Checking…");
     try {
-      const result = await withAuth(async (auth) => postRestoreCheck(dealId, auth));
+      const result = await withAuth(async (auth) => postRestoreCheck(dealId, targetHash, auth));
       setRestoreState(result.ok ? `Restore check ok.${result.detail ? ` ${result.detail}` : ""}` : "Restore check reported a problem.");
     } catch (e) {
       if (isEndpointMissing(e)) {
@@ -253,6 +258,13 @@ export default function EvidenceSection({ dealId }: { dealId: string }) {
                   >
                     {busyDownload === entry.fileHash ? "Loading…" : "Download"}
                   </button>
+                  <button
+                    type="button"
+                    style={secondaryButton}
+                    onClick={() => void onRestoreCheck(entry.fileHash)}
+                  >
+                    Restore check
+                  </button>
                 </li>
               ))}
             </ul>
@@ -295,12 +307,14 @@ export default function EvidenceSection({ dealId }: { dealId: string }) {
         </label>
         <label style={{ display: "block", fontSize: 14, marginTop: 8 }}>
           Kind:
-          <input
+          <select
             value={kind}
             onChange={(e) => setKind(e.target.value)}
-            placeholder="screenshot, receipt, log…"
             style={{ display: "block", width: "100%", padding: 8, boxSizing: "border-box" }}
-          />
+          >
+            <option value="delivery">delivery</option>
+            <option value="dispute">dispute</option>
+          </select>
         </label>
         <label style={{ display: "block", fontSize: 14, marginTop: 8 }}>
           Description (visible to parties/reviewers — no secrets):

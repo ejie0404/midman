@@ -81,6 +81,57 @@ describe("server-pinned draft binding", () => {
     assert.match(result.error, /Deal configuration unavailable/);
   });
 
+  it("pins readiness policy and non-zero consent hash for <=3h short deals", () => {
+    const reqPolicy = h(0x99);
+    const env = { ...ENV, MIDMAN_READINESS_REQUIRED_POLICY_ID: reqPolicy };
+    const shortInput = { ...hostileTerms(), category: "INSTANT_CODE", deliverySeconds: 3600, inspectionSeconds: 3600 };
+    const result = resolveDraftBinding(shortInput, env);
+    assert.equal(result.ok, true);
+    assert.equal(result.input.policyIds.readiness, reqPolicy);
+  });
+
+  it("allows selecting USDT when USDT_ADDRESS is configured in single-chain mode", () => {
+    const USDT = "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2";
+    const env = { ...ENV, USDT_ADDRESS: USDT };
+    const res = resolveDraftBinding({ ...hostileTerms(), chainId: 8453, token: USDT }, env);
+    assert.equal(res.ok, true);
+    assert.equal(res.input.token, USDT);
+    assert.equal(res.input.tokenSymbol, "USDT");
+    assert.equal(res.input.tokenDecimals, 6);
+  });
+
+  it("routes multi-chain MIDMAN_CHAINS_JSON including 18-decimal BSC tokens", () => {
+    const BSC_HUB = "0x0000000000000000000000000000000000000b5c";
+    const BSC_USDT = "0x55d398326f99059fF775485246999027B3197955";
+    const chainsEnv = {
+      MIDMAN_CHAINS_JSON: JSON.stringify([
+        {
+          chainId: 8453,
+          hub: HUB,
+          platformFeeRecipient: PLATFORM,
+          arbitrationCostRecipient: ARBITRATION,
+          policyIds: POLICY_IDS,
+          tokens: [{ symbol: "USDC", address: USDC, decimals: 6, supportsEip3009: true }],
+        },
+        {
+          chainId: 56,
+          hub: BSC_HUB,
+          platformFeeRecipient: PLATFORM,
+          arbitrationCostRecipient: ARBITRATION,
+          policyIds: POLICY_IDS,
+          tokens: [{ symbol: "USDT", address: BSC_USDT, decimals: 18, supportsEip3009: false }],
+        },
+      ]),
+    };
+    const bsc = resolveDraftBinding({ ...hostileTerms(), chainId: 56, token: BSC_USDT }, chainsEnv);
+    assert.equal(bsc.ok, true);
+    assert.equal(bsc.input.chainId, 56);
+    assert.equal(bsc.input.hub, BSC_HUB);
+    assert.equal(bsc.input.token, BSC_USDT);
+    assert.equal(bsc.input.tokenSymbol, "USDT");
+    assert.equal(bsc.input.tokenDecimals, 18);
+  });
+
   it("keeps client values only outside production when unconfigured", () => {
     const result = resolveDraftBinding(hostileTerms(), {});
     assert.equal(result.ok, true);

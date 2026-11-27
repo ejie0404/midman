@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-/// @notice Append-only policy registry, reviewer panels with epoch rotation,
-/// operational roles, and the Base outage ledger.
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+
+/// @notice Append-only policy registry, token allowlist, reviewer panels with
+/// epoch rotation, operational roles, and optional L2 sequencer outage ledger.
 /// @dev Funded deals pin policy IDs, quorums, delays and reviewer epochs at
 /// funding time, so later registrations or rotations can never rewrite an
 /// existing deal's economics. New IDs only affect future deals.
@@ -74,6 +76,14 @@ contract MidmanPolicies {
     mapping(bytes32 => OutagePolicy) public outagePolicies;
     mapping(bytes32 => CatastrophicPolicy) public catastrophicPolicies;
 
+    // ---- Supported stablecoins (append-only allowlist) ----
+    struct TokenConfig {
+        bool allowed;
+        uint8 decimals;
+        bool supportsEip3009;
+    }
+    mapping(address => TokenConfig) public supportedTokens;
+
     // ---- Reviewer panels with epochs (P-07) ----
     uint64 public authEpoch;
     mapping(uint64 => address[]) public primaryPanel;
@@ -101,6 +111,7 @@ contract MidmanPolicies {
     PendingAddress public pendingAdmissionSigner;
     PendingAddress public pendingTreasury;
     PendingAddress public pendingFeed;
+    PendingAddress public pendingPauser;
 
     // ---- Outage ledger (chain-global truth, P-09) ----
     // Append-only retained intervals with strictly absolute-age pruning and a
@@ -146,6 +157,7 @@ contract MidmanPolicies {
     event OutageAudited(uint80 indexed roundId);
     event GovernanceProposed(address indexed next);
     event GovernanceTransferred(address indexed next);
+    event TokenRegistered(address indexed token, uint8 decimals, bool supportsEip3009);
 
     error NotGovernance();
     error AlreadyRegistered();
@@ -185,16 +197,19 @@ contract MidmanPolicies {
         lastAuditedRound = _seedWatermark(sequencerFeed_);
     }
 
-    /// @notice Coverage watermark for a feed's live head. A down head means the
-    /// newest round is the ongoing outage; the prior round (its recovery
-    /// boundary) is the last fully audited one.
+    /// @notice Coverage watermark for a feed's live head. When sequencerFeed is
+    /// address(0) (non-sequencer chains such as BSC/Polygon/Ethereum), no feed
+    /// watermark is needed and 0 is returned.
     function _seedWatermark(address feed) internal view returns (uint80) {
+        if (feed == address(0)) return 0;
         (bool ok, bytes memory ret) = feed.staticcall(abi.encodeWithSignature("latestRoundData()"));
         require(ok && ret.length == 160, BadPanel());
         (uint80 rid, int256 ans, uint256 st,, uint80 air) =
             abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
         require(rid != 0 && air == rid && st != 0 && st <= block.timestamp, BadPanel());
-        return ans == 0 ? rid : rid - 1;
+        if (ans == 0) return rid;
+        require(uint64(rid) > 1, BadPanel());
+        return rid - 1;
     }
 
     /// @notice Panel admission rules (P-05/P-15): a required 5-member primary
@@ -319,6 +334,19 @@ contract MidmanPolicies {
         emit PolicyRegistered(id, contentHash);
     }
 
+    function registerToken(address token, bool supportsEip3009) external onlyGovernance {
+        require(token != address(0), BadAddress());
+        require(!supportedTokens[token].allowed, AlreadyRegistered());
+        uint8 dec = IERC20Metadata(token).decimals();
+        require(dec >= 6 && dec <= 18, BadPanel());
+        supportedTokens[token] = TokenConfig({allowed: true, decimals: dec, supportsEip3009: supportsEip3009});
+        emit TokenRegistered(token, dec, supportsEip3009);
+    }
+
+    function isTokenAllowed(address token) external view returns (bool) {
+        return supportedTokens[token].allowed;
+    }
+
     // ---- Panel rotation (72h timelock, epoch-gated) ----
     function proposePanel(address[] calldata primary_, address[] calldata fallback_, address[] calldata veto_)
         external
@@ -385,6 +413,14 @@ contract MidmanPolicies {
         _propose(pendingFeed, "feed", v);
     }
 
+    function proposePauser(address v) external onlyGovernance {
+        _propose(pendingPauser, "pauser", v);
+    }
+
+    function executePauser() external onlyGovernance {
+        pauser = _execute(pendingPauser, "pauser", pauser);
+    }
+
     /// @notice Rotating the feed reseeds the watermark from the NEW feed's head
     /// (round ids are per-feed, so the old watermark is meaningless there).
     /// While the old feed is still readable, every transition on it must be
@@ -424,6 +460,7 @@ contract MidmanPolicies {
     /// a late historical report can never age out a live interval. Retained
     /// intervals older than MAX_HISTORY_AGE are pruned by absolute age only.
     function reportOutage(uint80 roundId) external {
+        require(sequencerFeed != address(0), BadPanel());
         // Completeness: only the next un-audited transition may be consumed, so
         // a skipped/unreported outage leaves the watermark short of the head and
         // blocks deadline math instead of silently shortening a clock.
@@ -464,6 +501,7 @@ contract MidmanPolicies {
     /// rounds carry no downtime, so this never shortens a clock; it is how the
     /// watermark crosses a proxy phase whose first round reports up.
     function advanceWatermark() external {
+        require(sequencerFeed != address(0), NoPending());
         (bool hasNext, uint80 next) = successorRound(lastAuditedRound);
         require(hasNext, NoPending());
         (, int256 ans,) = _roundView(next);
@@ -475,6 +513,7 @@ contract MidmanPolicies {
     /// @notice The feed round after `rid`: `rid + 1` in the same proxy phase,
     /// else the first round of the next phase. exists=false at the head.
     function successorRound(uint80 rid) public view returns (bool exists, uint80 next) {
+        if (sequencerFeed == address(0)) return (false, 0);
         (bool ok,,) = _roundView(rid + 1);
         if (ok) return (true, rid + 1);
         uint80 phase = rid >> 64;
@@ -489,6 +528,7 @@ contract MidmanPolicies {
     /// must be the watermark itself; a down head is the ongoing outage (covered
     /// by the live trailing interval) and needs only its predecessor audited.
     function watermarkCovers(uint80 head, bool headUp) public view returns (bool) {
+        if (sequencerFeed == address(0)) return true;
         uint80 la = lastAuditedRound;
         if (headUp) return la == head;
         if (la >= head) return true;
@@ -499,6 +539,7 @@ contract MidmanPolicies {
     /// @notice Coverage of the configured feed's live head; readable=false when
     /// the latest round is malformed.
     function _headCovered() internal view returns (bool readable, bool covered) {
+        if (sequencerFeed == address(0)) return (true, true);
         (bool ok, bytes memory ret) = sequencerFeed.staticcall(abi.encodeWithSignature("latestRoundData()"));
         if (!ok || ret.length != 160) return (false, false);
         (uint80 rid, int256 ans,,, uint80 air) = abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
@@ -509,6 +550,7 @@ contract MidmanPolicies {
     /// @notice Strictly validated historical round; ok=false for a missing,
     /// reverted, inconsistent or future-dated round.
     function _roundView(uint80 rid) internal view returns (bool ok, int256 ans, uint256 startedAt) {
+        if (sequencerFeed == address(0)) return (false, 0, 0);
         (bool success, bytes memory ret) =
             sequencerFeed.staticcall(abi.encodeWithSignature("getRoundData(uint80)", rid));
         if (!success || ret.length != 160) return (false, 0, 0);

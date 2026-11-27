@@ -821,6 +821,7 @@ export interface AwardPreviewInput {
   readonly sellerAwardUnits: string;
   readonly claimantBondUnits?: string | undefined;
   readonly respondentBondUnits?: string | undefined;
+  readonly tokenDecimals?: number | undefined;
 }
 
 export interface AwardPreview {
@@ -844,7 +845,7 @@ export function previewAward(input: AwardPreviewInput): AwardPreview {
   const principal = BigInt(input.principalUnits);
   const quotedFee = BigInt(input.quotedFeeUnits);
   const award = BigInt(input.sellerAwardUnits);
-  const settled = normalSettlement(principal, quotedFee, award, input.buyerFeeBps);
+  const settled = normalSettlement(principal, quotedFee, award, input.buyerFeeBps, input.tokenDecimals ?? 6);
   const costs = partialBondCosts(
     principal,
     award,

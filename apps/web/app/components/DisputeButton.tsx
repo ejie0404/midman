@@ -31,11 +31,13 @@ export default function DisputeButton({
   hub,
   chainId,
   agreementDigest,
+  tokenSymbol = "USDC",
 }: {
   dealId: string;
   hub: `0x${string}`;
   chainId: number;
   agreementDigest: `0x${string}`;
+  tokenSymbol?: string;
 }) {
   const [reasonCode, setReasonCode] = useState("1");
   const [mode, setMode] = useState<"relay" | "direct">("relay");
@@ -99,12 +101,12 @@ export default function DisputeButton({
           intent.expiresAt,
           sig,
         );
-        hash = await sendDirect(hub, data);
+        hash = await sendDirect(hub, data, chainId);
       }
 
       setTxHash(hash);
       setDetail(`Tx ${hash} submitted. Waiting for the exact receipt…`);
-      const receipt = await waitForReceipt(hash);
+      const receipt = await waitForReceipt(hash, { chainId });
       confirmEvent(receipt, hub, "DisputeOpened", (args) => {
         return String(args["dealId"]).toLowerCase() === dealId.toLowerCase();
       });
@@ -122,7 +124,7 @@ export default function DisputeButton({
     <div>
       <div style={warning}>
         <strong>One free freeze per deal.</strong> Opening a dispute permanently consumes the deal&apos;s single
-        dispute (`DisputeExhausted` afterwards). Escalation later requires a real 5 USDC-minimum bond. Freeze first,
+        dispute (`DisputeExhausted` afterwards). Escalation later requires a real 5 {tokenSymbol}-minimum bond. Freeze first,
         gather evidence second.
       </div>
       {phase !== "freeze-included" ? (

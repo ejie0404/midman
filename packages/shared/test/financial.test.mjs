@@ -3,11 +3,18 @@ import assert from "node:assert/strict";
 import {
   catastrophicSplit,
   feeRateBps,
+  findKnownToken,
+  getChainMetadata,
   isTimely,
+  LOW_GAS_MAINNET_CHAIN_IDS,
+  minBondUnits,
+  minPrincipalUnits,
   normalSettlement,
   partialBondCosts,
   quoteFee,
-} from "../dist/financial.js";
+  SUPPORTED_CHAINS,
+  toUsd6Units,
+} from "../dist/index.js";
 
 describe("fee tiers (locked boundaries)", () => {
   it("matches spec boundaries", () => {
@@ -75,5 +82,35 @@ describe("deadline comparisons", () => {
   it("timely is strict <", () => {
     assert.equal(isTimely(99, 100), true);
     assert.equal(isTimely(100, 100), false);
+  });
+});
+
+describe("18-decimal BSC scaling and chain catalog", () => {
+  it("scales minimums, quotes, and settlements for 18-decimal tokens", () => {
+    const e18 = 10n ** 18n;
+    assert.equal(minPrincipalUnits(18), 5n * e18);
+    assert.equal(minBondUnits(18), 5n * e18);
+    assert.equal(quoteFee(5n * e18, 3600, 18), (e18 / 2n));
+    const settled = normalSettlement(100n * e18, e18 / 2n, 70n * e18, 10_000, 18);
+    assert.equal(settled.earnedFee, 350_000n * 10n ** 12n);
+    assert.equal(settled.buyerClaim + settled.sellerClaim + settled.earnedFee, settled.funded);
+    assert.equal(toUsd6Units(5n * e18 + 1n, 18), 5_000_001n);
+  });
+
+  it("exposes verified Base, BSC, Arbitrum, Optimism, Polygon, and Ethereum metadata", () => {
+    const bsc = getChainMetadata(56);
+    assert.equal(bsc.nativeSymbol, "BNB");
+    assert.equal(bsc.hasSequencerFeed, false);
+    const bscUsdt = findKnownToken(56, "0x55d398326f99059ff775485246999027b3197955");
+    assert.equal(bscUsdt.symbol, "USDT");
+    assert.equal(bscUsdt.decimals, 18);
+    assert.equal(bscUsdt.supportsEip3009, false);
+    const ethUsdt = findKnownToken(1, "0xdAC17F958D2ee523a2206206994597C13D831ec7");
+    assert.equal(ethUsdt.resetApprovalBeforeIncrease, true);
+    const baseUsdc = findKnownToken(8453, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    assert.equal(baseUsdc.supportsEip3009, true);
+    assert.deepEqual([...LOW_GAS_MAINNET_CHAIN_IDS], [56, 8453, 137, 42161, 10]);
+    assert.equal(SUPPORTED_CHAINS[0].chainId, 56);
+    assert.equal(LOW_GAS_MAINNET_CHAIN_IDS.includes(1), false);
   });
 });

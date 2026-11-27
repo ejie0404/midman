@@ -3,7 +3,7 @@
 // Pure and deterministic: no clocks, no I/O. Money stays exact bigint USDC
 // smallest units. The admission signer (risk role) can deny new funding but
 // cannot settle or redirect; funded deals are never rewritten by these caps.
-import { MIN_PRINCIPAL_UNITS } from "@midman/shared";
+import { minPrincipalUnits } from "@midman/shared";
 
 /** The six V1 categories admitted at launch (policy-register P-12/P-14). */
 export const V1_CATEGORIES = [
@@ -137,6 +137,8 @@ export interface AdmissionContext {
   readonly pairExposure24hUnits: bigint;
   /** Optional per-pod concurrent escalated cases (defaults to 0). */
   readonly activeEscalatedCountPerPod?: number;
+  /** Optional token decimals (defaults to 6). */
+  readonly tokenDecimals?: number;
 }
 
 export interface AdmissionDecision {
@@ -168,7 +170,7 @@ export class AdmissionControls {
     );
     if (!allowlisted) return reject("category-not-allowlisted");
 
-    if (ctx.principalUnits < MIN_PRINCIPAL_UNITS) return reject("principal-below-minimum");
+    if (ctx.principalUnits < minPrincipalUnits(ctx.tokenDecimals ?? 6)) return reject("principal-below-minimum");
 
     const perPod = ctx.activeEscalatedCountPerPod ?? 0;
     if (perPod >= limits.maxConcurrentEscalatedPerPod) return reject("per-pod-concurrency-limit");

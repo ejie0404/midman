@@ -10,7 +10,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Address } from "viem";
 import type { ChainReader } from "@midman/chain";
 import type { DraftRecord, Store } from "../db.js";
-import { verifySignedRequest, dealParty } from "../evidence/access.js";
+import { verifySignedRequest, dealParty, reviewerCanAccess } from "../evidence/access.js";
 import { CATEGORY_ORDER, getCategory, hashDeliveryManifest, validateDelivery } from "./categories.js";
 import {
   deliveryForms,
@@ -82,18 +82,6 @@ async function partyOf(deps: CategoryRouteDeps, dealId: string, wallet: string):
   }
 }
 
-/** Reviewer allowlist read access via REVIEWER_WALLETS (comma-separated). */
-function isReviewer(wallet: string): boolean {
-  const raw = process.env["REVIEWER_WALLETS"] ?? "";
-  const allowlist = new Set(
-    raw
-      .split(",")
-      .map((entry) => entry.trim().toLowerCase())
-      .filter((entry) => entry.length > 0),
-  );
-  return allowlist.has(wallet.toLowerCase());
-}
-
 async function authedDeal(
   request: FastifyRequest,
   dealId: string,
@@ -160,7 +148,9 @@ export function registerCategoryRoutes(
     const authed = await authedDeal(request, request.params.dealId, deps.store);
     if ("error" in authed) return reply.code(authed.status).send(bad(authed.error));
     const role = await partyOf(deps, request.params.dealId, authed.wallet);
-    if (!role && !isReviewer(authed.wallet)) return reply.code(403).send(bad("Not authorized"));
+    if (!role && !reviewerCanAccess(request.params.dealId, authed.wallet)) {
+      return reply.code(403).send(bad("Not authorized"));
+    }
     const form = forms.get(request.params.dealId);
     if (!form) return reply.code(404).send(bad("No delivery form"));
     return form;
@@ -189,7 +179,9 @@ export function registerMessageRoutes(
     const authed = await authedDeal(request, request.params.dealId, deps.store);
     if ("error" in authed) return reply.code(authed.status).send(bad(authed.error));
     const role = await partyOf(deps, request.params.dealId, authed.wallet);
-    if (!role && !isReviewer(authed.wallet)) return reply.code(403).send(bad("Not authorized"));
+    if (!role && !reviewerCanAccess(request.params.dealId, authed.wallet)) {
+      return reply.code(403).send(bad("Not authorized"));
+    }
     return { dealId: request.params.dealId, messages: threads.list(request.params.dealId) };
   });
 }

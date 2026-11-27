@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import {
   formatUnits,
   formatUSDC,
+  formatToken,
+  formatAmount,
   parseUSDC,
+  parseTokenUnits,
   formatFeePct,
   effectiveFeeBps,
   countdownTo,
@@ -50,6 +53,16 @@ describe("money formatting (exact, no floats)", () => {
   it("computes effective fee bps exactly", () => {
     assert.equal(effectiveFeeBps("350000", "100000000"), 35n);
     assert.equal(effectiveFeeBps("0", "5000000"), 0n);
+  });
+
+  it("formats 18-decimal BSC stablecoin units accurately without floats", () => {
+    const e18 = 10n ** 18n;
+    assert.equal(parseTokenUnits("5.25", 18), (525n * 10n ** 16n).toString());
+    assert.equal(parseUSDC("100", 18), (100n * e18).toString());
+    assert.equal(formatUnits(5n * e18, 18), "5.000000000000000000");
+    assert.equal(formatAmount(5n * e18, 18), "5.00");
+    assert.equal(formatAmount(525n * 10n ** 16n, 18), "5.25");
+    assert.equal(formatToken(5n * e18, 18, "USDT"), "5.000000000000000000 USDT");
   });
 
   it("formats countdowns from unix seconds", () => {

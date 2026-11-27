@@ -85,7 +85,7 @@ export interface AuthPersistence {
   getChallenge(nonce: string): Promise<PersistedChallenge | null>;
   /** Remove-and-return the challenge; concurrent callers see at most one hit. */
   delConsumeChallenge(nonce: string): Promise<PersistedChallenge | null>;
-  revokeSession(nonce: string): Promise<void>;
+  revokeSession(nonce: string, expiresAtIso?: string | null): Promise<void>;
   isRevoked(nonce: string): Promise<boolean>;
   recordInvitation(invitation: StoredInvitation): Promise<void>;
   getInvitation(draftId: string): Promise<StoredInvitation | null>;
@@ -141,7 +141,7 @@ export class MemoryAuthPersistence implements AuthPersistence {
     return record ? { ...record } : null;
   }
 
-  async revokeSession(nonce: string): Promise<void> {
+  async revokeSession(nonce: string, _expiresAtIso?: string | null): Promise<void> {
     this.revoked.add(nonce);
   }
 
@@ -264,8 +264,8 @@ export function createStoreAuthPersistence(store: AuthKvStore): AuthPersistence 
       };
       return store.withTransaction ? store.withTransaction(run) : run(store);
     },
-    async revokeSession(nonce) {
-      await store.authPut(SCOPE.revoked, nonce, true);
+    async revokeSession(nonce, expiresAtIso) {
+      await store.authPut(SCOPE.revoked, nonce, true, expiresAtIso ?? null);
     },
     async isRevoked(nonce) {
       return (await store.authGet(SCOPE.revoked, nonce)) !== null;

@@ -5,7 +5,7 @@
 import type { FastifyInstance } from "fastify";
 import type { Hash } from "viem";
 import { PHASE_NAMES } from "@midman/chain";
-import type { RouteDeps } from "./routes.js";
+import { runtimeForTerms, type RouteDeps } from "./routes.js";
 import { requireAuth } from "./auth/permissions.js";
 
 const DEFAULT_LIMIT = 25;
@@ -20,6 +20,10 @@ export interface MyDeal {
   readonly category: string | null;
   readonly principalUnits: string | null;
   readonly fundedUnits: string | null;
+  readonly chainId?: number | null;
+  readonly token?: string | null;
+  readonly tokenSymbol?: string | null;
+  readonly tokenDecimals?: number | null;
   /** Chain phase name for funded deals; null when unfunded or unreadable. */
   readonly chainPhase: string | null;
 }
@@ -47,15 +51,17 @@ export function registerMeRoutes(app: FastifyInstance, deps: RouteDeps): void {
         const role = buyer === me ? "buyer" : seller === me ? "seller" : "creator";
         const counterparty =
           role === "buyer" ? draft.terms["seller"] ?? null : role === "seller" ? draft.terms["buyer"] ?? null : null;
+        const rt = runtimeForTerms(deps, draft.terms);
         let chainPhase: string | null = null;
-        if (deps.reader && deps.hub && /^0x[0-9a-fA-F]{64}$/.test(draft.dealId)) {
+        if (rt.reader && rt.hub && /^0x[0-9a-fA-F]{64}$/.test(draft.dealId)) {
           try {
-            const chain = await deps.reader.getDeal(deps.hub, draft.dealId as Hash);
+            const chain = await rt.reader.getDeal(rt.hub, draft.dealId as Hash);
             if (chain["funded"] === true) chainPhase = PHASE_NAMES[Number(chain["phase"])] ?? "UNKNOWN";
           } catch {
             chainPhase = null;
           }
         }
+        const parsedDecimals = draft.terms["tokenDecimals"] ? Number(draft.terms["tokenDecimals"]) : null;
         return {
           draftId: draft.id,
           dealId: draft.dealId,
@@ -65,6 +71,10 @@ export function registerMeRoutes(app: FastifyInstance, deps: RouteDeps): void {
           category: draft.terms["category"] ?? null,
           principalUnits: draft.terms["principalUnits"] ?? null,
           fundedUnits: draft.terms["fundedUnits"] ?? null,
+          ...(rt.chainId !== null ? { chainId: rt.chainId } : {}),
+          ...(draft.terms["token"] ? { token: draft.terms["token"] } : {}),
+          ...(draft.terms["tokenSymbol"] ? { tokenSymbol: draft.terms["tokenSymbol"] } : {}),
+          ...(parsedDecimals !== null && Number.isInteger(parsedDecimals) ? { tokenDecimals: parsedDecimals } : {}),
           chainPhase,
         };
       }),

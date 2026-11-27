@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Midman Postgres backup daily at 18:30 UTC (02:30 Singapore)
+
+[Timer]
+OnCalendar=*-*-* 18:30:00 UTC
+# Run a missed run (host was off or rebooted) at the next boot.
+Persistent=true
+Unit=midman-backup.service
+
+[Install]
+WantedBy=timers.target

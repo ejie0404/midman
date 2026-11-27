@@ -1,23 +1,37 @@
-// Exact money formatting for Midman V1. USDC has 6 decimals.
+// Exact money formatting for Midman V1. Supports 6-decimal and 18-decimal stablecoins.
 // Rules: bigint/strings only, NEVER floats. All functions are pure.
 // Uses only erasable TypeScript so Node 24 can import this file directly
 // in tests (no enums, namespaces, or parameter properties).
 
 const DEFAULT_DECIMALS = 6;
 
-/** Parse a decimal USDC string (e.g. "1.5", "0.500000") into exact smallest-unit string. */
-export function parseUSDC(value: string, decimals: number = DEFAULT_DECIMALS): string {
+function assertDecimals(decimals: number): void {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) {
+    throw new RangeError(`Unsupported token decimals: ${decimals}`);
+  }
+}
+
+/** Parse a decimal token string (e.g. "1.5", "0.500000") into exact smallest-unit string. */
+export function parseTokenUnits(value: string, decimals: number = DEFAULT_DECIMALS): string {
+  assertDecimals(decimals);
   const trimmed = value.trim();
-  if (!/^\d+(\.\d{1,6})?$/.test(trimmed) || decimals !== DEFAULT_DECIMALS) {
-    throw new RangeError(`Invalid USDC amount: ${value}`);
+  const pattern = decimals === 0 ? /^\d+$/ : new RegExp(`^\\d+(\\.\\d{1,${decimals}})?$`);
+  if (!pattern.test(trimmed)) {
+    throw new RangeError(`Invalid token amount: ${value}`);
   }
   const dot = trimmed.indexOf(".");
   const whole = dot === -1 ? trimmed : trimmed.slice(0, dot);
   const frac = dot === -1 ? "" : trimmed.slice(dot + 1);
   if (frac.length > decimals) throw new RangeError(`Too many decimals: ${value}`);
-  const paddedFrac = (frac + "000000").slice(0, decimals);
-  const units = BigInt(whole === "" ? "0" : whole) * 1_000_000n + BigInt(paddedFrac);
+  const paddedFrac = frac.padEnd(decimals, "0");
+  const base = 10n ** BigInt(decimals);
+  const units = BigInt(whole === "" ? "0" : whole) * base + (paddedFrac === "" ? 0n : BigInt(paddedFrac));
   return units.toString();
+}
+
+/** Alias kept for backwards compatibility; supports arbitrary decimals (default 6). */
+export function parseUSDC(value: string, decimals: number = DEFAULT_DECIMALS): string {
+  return parseTokenUnits(value, decimals);
 }
 
 function groupThousands(digits: string): string {
@@ -31,13 +45,14 @@ function groupThousands(digits: string): string {
   return out;
 }
 
-/** Format smallest-unit string/bigint as "1,234.567890" (6 decimals, thousands separators). */
+/** Format smallest-unit string/bigint as "1,234.567890" (exact decimals, thousands separators). */
 export function formatUnits(units: string | bigint, decimals: number = DEFAULT_DECIMALS): string {
-  if (decimals !== DEFAULT_DECIMALS) throw new RangeError("Only 6-decimal USDC is supported");
+  assertDecimals(decimals);
   const value = typeof units === "bigint" ? units : BigInt(units);
   if (value < 0n) throw new RangeError("Negative units");
-  const base = 1_000_000n;
+  const base = 10n ** BigInt(decimals);
   const whole = value / base;
+  if (decimals === 0) return groupThousands(whole.toString());
   const frac = (value % base).toString().padStart(decimals, "0");
   return `${groupThousands(whole.toString())}.${frac}`;
 }
@@ -46,17 +61,26 @@ export function formatUnits(units: string | bigint, decimals: number = DEFAULT_D
  * Human display of an exact amount: thousands separators, trailing zeros
  * trimmed down to 2 decimals ("1,234.50", "0.123456"). Never rounds.
  */
-export function formatAmount(units: string | bigint): string {
-  const full = formatUnits(units);
+export function formatAmount(units: string | bigint, decimals: number = DEFAULT_DECIMALS): string {
+  const full = formatUnits(units, decimals);
   const [whole, frac = ""] = full.split(".");
   let trimmed = frac.replace(/0+$/, "");
   if (trimmed.length < 2) trimmed = trimmed.padEnd(2, "0");
   return `${whole}.${trimmed}`;
 }
 
+/** Format smallest units as "1,234.567890 <SYMBOL>". */
+export function formatToken(
+  units: string | bigint,
+  decimals: number = DEFAULT_DECIMALS,
+  symbol: string = "USDC",
+): string {
+  return `${formatUnits(units, decimals)} ${symbol}`;
+}
+
 /** Format smallest units as "1,234.567890 USDC". */
 export function formatUSDC(units: string | bigint): string {
-  return `${formatUnits(units)} USDC`;
+  return `${formatUnits(units, DEFAULT_DECIMALS)} USDC`;
 }
 
 /** Format an effective fee in basis points as "x.xx%" using integer math only. */
@@ -126,4 +150,3 @@ export function formatSpan(totalSeconds: number): string {
   if (minutes > 0) return plural(minutes, "minute");
   return plural(totalSeconds, "second");
 }
-

@@ -4,7 +4,7 @@ pragma solidity 0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {MidmanHub} from "../src/MidmanHub.sol";
 import {MidmanPolicies} from "../src/MidmanPolicies.sol";
-import {MockUSDC, MockFeed} from "./Mocks.t.sol";
+import {MockUSDC, MockFeed, MockERC20Configurable} from "./Mocks.t.sol";
 import {DeployProdBase, DeployPolicyIds} from "../script/DeployProd.s.sol";
 import {DeployDevBase} from "../script/DeployDev.s.sol";
 
@@ -164,6 +164,30 @@ contract DeployScriptsTest is Test, DeployProdBase, DeployDevBase {
         (bool b7, bytes32 h7) = pol.catastrophicPolicies(DeployPolicyIds.CATASTROPHIC);
         assertTrue(b7, "catastrophic registered");
         assertEq(h7, bytes32(uint256(0x88)), "catastrophic hash");
+    }
+
+    function testProdBscAllowsZeroFeedAndScales18DecimalBonds() public {
+        vm.chainId(56);
+        ProdConfig memory c = _validProdConfig();
+        MockERC20Configurable bscUsdc = new MockERC20Configurable("BSC USDC", "USDC", 18);
+        c.usdc = address(bscUsdc);
+        c.feed = address(0);
+
+        vm.startPrank(c.governance);
+        ProdDeployment memory out = _deployProd(c, c.governance);
+        vm.stopPrank();
+
+        MidmanPolicies pol = MidmanPolicies(out.policies);
+        MidmanHub hub = MidmanHub(out.hub);
+        assertEq(pol.sequencerFeed(), address(0), "bsc allows zero sequencer feed");
+        assertEq(hub.usdcDecimals(), 18, "hub records 18 decimals");
+        (,, uint256 cb, uint256 rb) = pol.bondPolicies(DeployPolicyIds.BOND);
+        assertEq(cb, 5e18, "18-dec claimant bond");
+        assertEq(rb, 5e18, "18-dec respondent bond");
+        (bool allowed, uint8 dec, bool supports3009) = pol.supportedTokens(address(bscUsdc));
+        assertTrue(allowed, "primary token registered");
+        assertEq(dec, 18, "registered decimals");
+        assertFalse(supports3009, "18-dec token defaults to allowance-only");
     }
 
     // ---- Production: validation reverts ----

@@ -6,17 +6,27 @@
 // contract checks at funding). The creator signs here too.
 
 import { use, useCallback, useEffect, useState } from "react";
-import { postDealSignatures } from "../../../../lib/api";
-import { getAccount } from "../../../../lib/wallet";
-import { getWalletClient } from "../../../../lib/wallet";
-import { fetchFundingBundle, signDealTerms, type FundingBundle } from "../../../../lib/funding";
+import type { Address, Hash } from "viem";
+import { postDealSignatures, postRevokeNote } from "../../../../lib/api";
+import {
+  CHAIN_ID,
+  encodeRevokeUnfundedTerms,
+  ensureChain,
+  getAccount,
+  getWalletClient,
+  randomBytes32,
+  sendDirect,
+  waitForInclusion,
+} from "../../../../lib/wallet";
+import { fetchFundingBundle, normalizeDealTerms, signDealTerms, type FundingBundle } from "../../../../lib/funding";
 import { acceptInvitationAsCounterparty, clearInviteFromLocation, readInviteToken } from "../../../../lib/invite";
 import { formatAmount, formatSpan } from "../../../../lib/money";
+import { dealTokenMeta } from "../../../../lib/tokenMeta";
 import { friendlyError } from "../../../../lib/errors";
 import { categoryLabel, shortAddress } from "../../../../lib/dealPhase";
 import { useDeal } from "../../../components/useDeal";
 import { useSession } from "../../../components/useSession";
-import DealShell, { roleOf } from "../../../components/DealShell";
+import DealShell, { chainPhaseOf, roleOf } from "../../../components/DealShell";
 import { Button, ButtonLink, Callout, Card, Chip, Icon, KeyValues } from "../../../components/ui";
 
 const RULES = [
@@ -34,7 +44,9 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
   const [inviteToken, setInviteToken] = useState<string | null>(null);
   const [bundle, setBundle] = useState<FundingBundle | null>(null);
   const [acked, setAcked] = useState(false);
-  const [busy, setBusy] = useState<"accept" | "sign" | null>(null);
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [revoked, setRevoked] = useState(false);
+  const [busy, setBusy] = useState<"accept" | "sign" | "revoke" | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
 
   useEffect(() => {
@@ -71,7 +83,7 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
         draftId,
         token: inviteToken,
         signer: { address: account, signMessage: (m: string) => wallet.signMessage({ account, message: m }) },
-        chainId: Number(view.terms?.chainId ?? 8453),
+        chainId: Number(view.terms?.chainId ?? CHAIN_ID),
       });
       // Drop the token from the visible URL only after the server accepted it.
       clearInviteFromLocation(window.location, window.history);
@@ -104,6 +116,42 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
     }
   }
 
+  async function revokeTerms() {
+    if (!bundle || !role || !draftId || !view.terms) return;
+    setBusy("revoke");
+    setFailure(null);
+    try {
+      await ensureWallet();
+      const account = (await getAccount()) as Address;
+      const expected = role === "buyer" ? view.terms.buyer : view.terms.seller;
+      if (account.toLowerCase() !== expected.toLowerCase()) {
+        throw new Error(`Switch your wallet to ${shortAddress(expected)}, the ${role} on this deal.`);
+      }
+      const normalized = normalizeDealTerms(bundle.fullTerms);
+      await ensureChain(bundle.chainId);
+      const data = encodeRevokeUnfundedTerms(
+        normalized,
+        account,
+        randomBytes32(),
+        BigInt(Math.floor(Date.now() / 1_000) + 3_600),
+        "0x" as Hash,
+      );
+      const hash = await sendDirect(bundle.hub, data, bundle.chainId);
+      await waitForInclusion(hash, bundle.chainId);
+      try {
+        await postRevokeNote(draftId, account);
+      } catch {
+        // On-chain revocation is authoritative even if the note call fails.
+      }
+      setRevoked(true);
+      setConfirmRevoke(false);
+    } catch (e) {
+      setFailure(friendlyError(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const terms = view.terms;
   const needsAccept = Boolean(inviteToken) && (view.draftStatus === "invited" || view.draftStatus === "draft" || !terms);
 
@@ -115,7 +163,7 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
           {inviteToken ? (
             <div className="stack">
               <p style={{ margin: 0 }}>
-                Someone invited you to a USDC escrow deal. Sign in with the wallet address they invited to see the
+                Someone invited you to a stablecoin escrow deal. Sign in with the wallet address they invited to see the
                 terms. Nothing is charged by accepting.
               </p>
               {failure ? <Callout tone="danger">{failure}</Callout> : null}
@@ -136,12 +184,19 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
     );
   }
 
+  const meta = dealTokenMeta(terms, bundle);
   const mySig = role && bundle ? bundle.signatures[role] : null;
   const otherRole = role === "buyer" ? "seller" : "buyer";
   const otherSig = role && bundle ? bundle.signatures[otherRole] : null;
   const bothSigned = Boolean(bundle?.signatures.buyer && bundle?.signatures.seller);
   const pays = role === "buyer" ? terms.fundedUnits : null;
   const receives = view.quote?.sellerClaim ?? null;
+  const rules = [
+    "The buyer can freeze the deal once, for free, during inspection. Both sides then have 24 hours to agree.",
+    `If you don't agree, the buyer can escalate to an independent panel by posting a 5 ${meta.symbol} bond. The seller can post a matching bond to contest.`,
+    RULES[2]!,
+    RULES[3]!,
+  ];
 
   return (
     <DealShell
@@ -172,10 +227,12 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
         <hr className="divider" />
         <KeyValues
           rows={[
-            { label: "Price", value: `${formatAmount(terms.principalUnits)} USDC` },
-            { label: "Platform fee", value: `${formatAmount(terms.quotedFeeUnits)} USDC` },
-            { label: "Buyer deposits", value: `${formatAmount(terms.fundedUnits)} USDC` },
-            ...(receives ? [{ label: "Seller receives on release", value: `${formatAmount(receives)} USDC` }] : []),
+            { label: "Network", value: meta.chainName },
+            { label: "Currency", value: meta.symbol },
+            { label: "Price", value: `${formatAmount(terms.principalUnits, meta.decimals)} ${meta.symbol}` },
+            { label: "Platform fee", value: `${formatAmount(terms.quotedFeeUnits, meta.decimals)} ${meta.symbol}` },
+            { label: "Buyer deposits", value: `${formatAmount(terms.fundedUnits, meta.decimals)} ${meta.symbol}` },
+            ...(receives ? [{ label: "Seller receives on release", value: `${formatAmount(receives, meta.decimals)} ${meta.symbol}` }] : []),
             { label: "Delivery window", value: formatSpan(Number(terms.deliverySeconds)) },
             { label: "Inspection window", value: formatSpan(Number(terms.inspectionSeconds)) },
             { label: "Category", value: categoryLabel(terms.category) },
@@ -184,13 +241,15 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
           ]}
         />
         {role === "buyer" && pays ? (
-          <Callout tone="info">You will deposit {formatAmount(pays)} USDC when you fund.</Callout>
+          <Callout tone="info">
+            You will deposit {formatAmount(pays, meta.decimals)} {meta.symbol} on {meta.chainName} when you fund.
+          </Callout>
         ) : null}
       </Card>
 
       <Card title="If something goes wrong">
         <ul style={{ margin: "0 0 12px", paddingLeft: 18 }} className="small">
-          {RULES.map((rule) => (
+          {rules.map((rule) => (
             <li key={rule} style={{ marginBottom: 6 }}>
               {rule}
             </li>
@@ -240,6 +299,35 @@ export default function ReviewPage({ params }: { params: Promise<{ id: string }>
           </p>
         ) : null}
       </Card>
+
+      {role && bundle && chainPhaseOf(view) === null ? (
+        <Card title="Cancel / revoke unfunded terms">
+          {revoked ? (
+            <Callout tone="success">Terms revoked on-chain. This deal can no longer be funded.</Callout>
+          ) : confirmRevoke ? (
+            <div className="stack" style={{ gap: 8 }}>
+              <p className="small muted" style={{ margin: 0 }}>
+                Revoking permanently invalidates these signed terms on-chain before funding.
+              </p>
+              <div className="row">
+                <Button variant="danger" disabled={busy !== null} onClick={() => void revokeTerms()}>
+                  {busy === "revoke" ? "Revoking…" : "Yes, revoke unfunded terms"}
+                </Button>
+                <Button variant="ghost" onClick={() => setConfirmRevoke(false)}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="row spread">
+              <span className="small muted">Changed your mind before funding? Revoke these terms on-chain.</span>
+              <Button variant="secondary" disabled={busy !== null} onClick={() => setConfirmRevoke(true)}>
+                Revoke unfunded terms
+              </Button>
+            </div>
+          )}
+        </Card>
+      ) : null}
     </DealShell>
   );
 }

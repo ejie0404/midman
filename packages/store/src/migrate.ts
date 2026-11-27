@@ -295,18 +295,23 @@ export async function runMigrations(
   const newlyApplied: string[] = [];
   for (const migration of ordered) {
     if (applied.has(migration.id)) continue;
-    await executor.query("BEGIN");
-    try {
-      await executor.query(migration.sql);
-      await executor.query("INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING", [
-        migration.id,
-      ]);
-      await executor.query("COMMIT");
-      newlyApplied.push(migration.id);
-    } catch (error) {
-      await executor.query("ROLLBACK");
-      throw error;
+    const applyOne = async (db: SqlExecutor): Promise<void> => {
+      await db.query(migration.sql);
+      await db.query("INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING", [migration.id]);
+    };
+    if (typeof executor.withTransaction === "function") {
+      await executor.withTransaction(applyOne);
+    } else {
+      await executor.query("BEGIN");
+      try {
+        await applyOne(executor);
+        await executor.query("COMMIT");
+      } catch (error) {
+        await executor.query("ROLLBACK");
+        throw error;
+      }
     }
+    newlyApplied.push(migration.id);
   }
   return newlyApplied;
 }

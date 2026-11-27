@@ -10,6 +10,8 @@ import multipart = require("@fastify/multipart");
 import { createHash } from "node:crypto";
 import type { Address } from "viem";
 import {
+  REQUEST_ACTION_HEADER,
+  REQUEST_NONCE_HEADER,
   canExportOriginal,
   declaredContentSha256,
   dealParty,
@@ -117,6 +119,18 @@ export function registerEvidenceRoutes(app: FastifyInstance, deps: EvidenceRoute
   app.post<{ Params: { dealId: string } }>("/deals/:dealId/evidence", async (req, reply) => {
     try {
       const dealId = req.params.dealId;
+      for (const h of ["x-wallet-address", "x-wallet-signature", "x-wallet-expiry"]) {
+        const val = req.headers[h];
+        if (typeof val !== "string" || val.trim() === "") {
+          return reply.code(401).send({ error: `Missing required signed-request header: ${h}` });
+        }
+      }
+      for (const h of [REQUEST_NONCE_HEADER, REQUEST_ACTION_HEADER]) {
+        const val = req.headers[h];
+        if (typeof val !== "string" || val.trim() === "") {
+          return reply.code(401).send({ error: "Metadata-bound signature required for evidence mutations" });
+        }
+      }
       // Parse first so the signed metadata can be compared against the ACTUAL
       // uploaded fields (filename/mime/size/content hash).
       let fileBytes: Buffer | null = null;
@@ -274,11 +288,10 @@ export function registerEvidenceRoutes(app: FastifyInstance, deps: EvidenceRoute
       }
       const bytes = await getSharedBlobStore().get(dealId, entry.fileHash);
       if (!bytes) return reply.code(404).send({ error: "Unknown file" });
+      const safeFilename =
+        (entry.filename ?? "evidence.bin").replace(/[\r\n"\\\x00-\x1f\x7f]/g, "_").trim() || "evidence.bin";
       reply.header("content-type", entry.mimetype ?? "application/octet-stream");
-      reply.header(
-        "content-disposition",
-        `attachment; filename="${entry.filename ?? "evidence.bin"}"`,
-      );
+      reply.header("content-disposition", `attachment; filename="${safeFilename}"`);
       if (wantsOriginal) reply.header("x-evidence-original-export", "audited");
       return reply.send(bytes);
     } catch (error) {

@@ -18,6 +18,7 @@ import {
   buildApproveCalldata,
   directFund,
   fetchFundingBundle,
+  needsZeroResetApprove,
   signAllowance,
   signPayment3009,
   signReadiness,
@@ -27,13 +28,12 @@ import {
   type Payment3009Signature,
 } from "../../../../lib/funding";
 import { formatAmount } from "../../../../lib/money";
+import { dealTokenMeta, txExplorerHref } from "../../../../lib/tokenMeta";
 import { friendlyError } from "../../../../lib/errors";
 import { useDeal } from "../../../components/useDeal";
 import { useSession } from "../../../components/useSession";
 import DealShell, { chainPhaseOf, roleOf } from "../../../components/DealShell";
 import { Button, ButtonLink, Callout, Card, Chip, Icon } from "../../../components/ui";
-
-const EXPLORER = process.env["NEXT_PUBLIC_EXPLORER_URL"] ?? "https://basescan.org";
 
 type StepState = "done" | "current" | "todo";
 
@@ -103,7 +103,9 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
   const loadBundle = useCallback(async () => {
     if (!draftId || role !== "buyer") return;
     try {
-      setBundle(await fetchFundingBundle(draftId));
+      const loaded = await fetchFundingBundle(draftId);
+      setBundle(loaded);
+      if (!loaded.payment3009) setMethod("approve");
     } catch (e) {
       setFailure(friendlyError(e));
     }
@@ -112,7 +114,7 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
   const loadToken = useCallback(async () => {
     if (!bundle || !session) return;
     try {
-      const client = getPublicClient();
+      const client = getPublicClient(bundle.chainId);
       const owner = session.wallet as Address;
       const [bal, allow] = await Promise.all([
         client.readContract({ address: bundle.token, abi: erc20Abi, functionName: "balanceOf", args: [owner] }),
@@ -145,10 +147,11 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
     }
   }
 
+  const meta = dealTokenMeta(view.terms, bundle);
   const funded = bundle ? BigInt(bundle.fundedUnits) : 0n;
   const signed = Boolean(bundle?.signatures.buyer && bundle?.signatures.seller);
   const approved = Boolean(bundle?.admission.granted?.signature);
-  const enoughUsdc = balance !== null && balance >= funded;
+  const enoughToken = balance !== null && balance >= funded;
   const allowanceOk = allowance !== null && allowance >= funded;
   const readinessNeeded = bundle?.readiness.required === true;
   const gasless = method === "gasless" && Boolean(bundle?.payment3009);
@@ -156,7 +159,7 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
     (gasless ? paymentSig !== null : Boolean(depositSig)) && (!readinessNeeded || Boolean(readinessSig)) && signedBundle !== null;
 
   const steps: StepState[] = (() => {
-    const done = [signed, approved, enoughUsdc && (gasless || allowanceOk), authorized, Boolean(fundedTx)];
+    const done = [signed, approved, enoughToken && (gasless || allowanceOk), authorized, Boolean(fundedTx)];
     const firstOpen = done.findIndex((d) => !d);
     return done.map((d, i) => (d ? "done" : i === firstOpen ? "current" : "todo"));
   })();
@@ -170,11 +173,16 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
   async function approveToken() {
     if (!bundle) return;
     await ensureWallet();
-    const wallet = getWalletClient();
+    const wallet = getWalletClient(bundle.chainId);
     await ensureChainId(wallet as unknown as { getChainId(): Promise<number> }, bundle.chainId);
-    const hash = await sendDirect(bundle.token, buildApproveCalldata(bundle.hub, bundle.fundedUnits));
+    if (needsZeroResetApprove(bundle.chainId, bundle.token, allowance, funded)) {
+      setPendingNote("Resetting existing token allowance to 0 first…");
+      const resetHash = await sendDirect(bundle.token, buildApproveCalldata(bundle.hub, "0"), bundle.chainId);
+      await waitForInclusion(resetHash, bundle.chainId);
+    }
+    const hash = await sendDirect(bundle.token, buildApproveCalldata(bundle.hub, bundle.fundedUnits), bundle.chainId);
     setPendingNote("Waiting for the approval to be included…");
-    await waitForInclusion(hash);
+    await waitForInclusion(hash, bundle.chainId);
     setPendingNote(null);
     await loadToken();
   }
@@ -248,8 +256,12 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
   async function depositRelayed() {
     if (!bundle || !draftId) return;
     await submitRelayFund(draftId, assembleRelayPayload(signedBundle!, sigs()));
-    setPendingNote("Submitted. Waiting for the deposit to land on Base (usually under a minute)…");
-    const confirmed = await waitForFundingEvent(draftId, bundle.hub, bundle.dealId, { intervalMs: 5_000, timeoutMs: 300_000 });
+    setPendingNote(`Submitted. Waiting for the deposit to land on ${meta.chainName} (usually under a minute)…`);
+    const confirmed = await waitForFundingEvent(draftId, bundle.hub, bundle.dealId, {
+      intervalMs: 5_000,
+      timeoutMs: 300_000,
+      publicClient: getPublicClient(bundle.chainId),
+    });
     setPendingNote(null);
     setFundedTx(confirmed.txHash);
   }
@@ -258,7 +270,7 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
     if (!bundle) return;
     await ensureWallet();
     const account = (await getAccount()) as Address;
-    const wallet = getWalletClient();
+    const wallet = getWalletClient(bundle.chainId);
     await ensureChainId(wallet as unknown as { getChainId(): Promise<number> }, bundle.chainId);
     setPendingNote("Confirm in your wallet, then wait for inclusion…");
     const result = await directFund(signedBundle!, sigs(), { account });
@@ -277,7 +289,7 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
           </Callout>
           {fundedTx ? (
             <p className="small" style={{ marginTop: 12 }}>
-              <a href={`${EXPLORER}/tx/${fundedTx}`} target="_blank" rel="noreferrer">
+              <a href={txExplorerHref(meta.chainId, fundedTx)} target="_blank" rel="noreferrer">
                 View the transaction
               </a>
             </p>
@@ -293,7 +305,11 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
       id={id}
       view={view}
       title="Fund the escrow"
-      subtitle={bundle ? `You'll deposit ${formatAmount(bundle.fundedUnits)} USDC. It stays in escrow until the deal completes.` : undefined}
+      subtitle={
+        bundle
+          ? `You'll deposit ${formatAmount(bundle.fundedUnits, meta.decimals)} ${meta.symbol} on ${meta.chainName}. It stays in escrow until the deal completes.`
+          : undefined
+      }
     >
       {role !== "buyer" ? (
         <Callout tone="neutral">{role === "seller" ? "Only the buyer funds this deal." : "Sign in as the buyer to fund this deal."}</Callout>
@@ -313,19 +329,19 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
                 {busy === "approval" ? "Checking…" : "Get funding approval"}
               </Button>
             </Step>
-            <Step n={3} state={steps[2]!} title={`Have ${formatAmount(bundle.fundedUnits)} USDC ready`}>
+            <Step n={3} state={steps[2]!} title={`Have ${formatAmount(bundle.fundedUnits, meta.decimals)} ${meta.symbol} ready`}>
               <p className="small muted">
-                Wallet balance: {balance === null ? "unknown" : `${formatAmount(balance)} USDC`}
-                {balance !== null && !enoughUsdc ? " — top up before continuing." : ""}
+                Wallet balance ({meta.chainName}): {balance === null ? "unknown" : `${formatAmount(balance, meta.decimals)} ${meta.symbol}`}
+                {balance !== null && !enoughToken ? " — top up before continuing." : ""}
               </p>
-              {enoughUsdc && !gasless && !allowanceOk ? (
+              {enoughToken && !gasless && !allowanceOk ? (
                 <>
                   <p className="small muted">
-                    Allow the escrow contract to take exactly {formatAmount(bundle.fundedUnits)} USDC. This is a one-off
-                    wallet transaction and needs a little ETH on Base for gas.
+                    Allow the escrow contract to take {formatAmount(bundle.fundedUnits, meta.decimals)} {meta.symbol}. This is a
+                    one-off wallet transaction and needs a little {meta.nativeSymbol} on {meta.chainName} for gas.
                   </p>
                   <Button disabled={busy !== null} onClick={() => void run("approve", approveToken)}>
-                    {busy === "approve" ? "Approving…" : "Allow USDC deposit"}
+                    {busy === "approve" ? "Approving…" : `Allow ${meta.symbol} deposit`}
                   </Button>
                 </>
               ) : (
@@ -339,7 +355,7 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
                 {readinessNeeded
                   ? "Two signatures: confirm you're ready to inspect within 3 hours, then authorize this exact deposit."
                   : gasless
-                    ? "One signature that lets the escrow take exactly this amount, for this deal only. No ETH or gas needed."
+                    ? "One signature that lets the escrow take exactly this amount, for this deal only. No native gas token needed."
                     : "One signature authorizing this exact deposit for this deal only."}
               </p>
               {bundle.payment3009 ? (
@@ -362,7 +378,7 @@ export default function FundPage({ params }: { params: Promise<{ id: string }> }
             <Step n={5} state={steps[4]!} title="Deposit into escrow">
               <div className="row">
                 <Button size="lg" disabled={busy !== null} onClick={() => void run("relay", depositRelayed)}>
-                  {busy === "relay" ? "Depositing…" : `Deposit ${formatAmount(bundle.fundedUnits)} USDC`}
+                  {busy === "relay" ? "Depositing…" : `Deposit ${formatAmount(bundle.fundedUnits, meta.decimals)} ${meta.symbol}`}
                 </Button>
                 <Button variant="ghost" disabled={busy !== null} onClick={() => void run("direct", depositDirect)}>
                   Send it from my wallet instead

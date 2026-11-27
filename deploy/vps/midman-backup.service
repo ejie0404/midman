@@ -1,0 +1,20 @@
+[Unit]
+Description=Midman nightly Postgres backup (age-encrypted, uploaded to R2)
+Documentation=file:///opt/midman/deploy/VPS.md
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# Invoked through bash so the script does not need the executable bit (Windows checkouts).
+ExecStart=/bin/bash /opt/midman/deploy/vps/backup.sh
+User=root
+Group=root
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=2h
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
