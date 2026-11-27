@@ -17,8 +17,9 @@ import {
   type Hex,
 } from "viem";
 import { HUB_ABI, PHASE_NAMES, TYPES as EIP712_TYPES, type ChainReader } from "@midman/chain";
-import { MIN_BOND_UNITS } from "@midman/shared";
+import { MIN_BOND_UNITS, minBondUnits } from "@midman/shared";
 import type { Store } from "../db.js";
+import { isOperator } from "../auth/permissions.js";
 import { isReviewer, verifySignedRequest } from "../evidence/access.js";
 import { getSharedRegistry } from "../evidence/registry.js";
 import { deliveryForms } from "../categories/registry.js";
@@ -294,7 +295,12 @@ export function registerReviewRoutes(app: FastifyInstance, deps: ReviewRouteDeps
     async (req, reply) => {
       try {
         const { dealId } = req.params;
-        await authReviewer(req, getCase(dealId) ? dealId : undefined);
+        const session = (req as { session?: { wallet: string } | null }).session;
+        if (session && isOperator("arbitration", session.wallet)) {
+          await verifySignedRequest(req);
+        } else {
+          await authReviewer(req, getCase(dealId) ? dealId : undefined);
+        }
         const body = (req.body ?? {}) as { primary?: string[]; fallback?: string[] };
         const record = await assignReviewers(dealId, {
           primary: body.primary ?? [],
@@ -313,10 +319,15 @@ export function registerReviewRoutes(app: FastifyInstance, deps: ReviewRouteDeps
     async (req, reply) => {
       try {
         const { dealId } = req.params;
-        const wallet = await authReviewer(req, dealId);
+        const session = (req as { session?: { wallet: string } | null }).session;
+        const isArbOperator = Boolean(session && isOperator("arbitration", session.wallet));
+        const wallet = isArbOperator ? await verifySignedRequest(req) : await authReviewer(req, dealId);
         const body = (req.body ?? {}) as { reviewer?: string; reason?: string };
-        if (typeof body.reviewer !== "string" || body.reviewer.toLowerCase() !== wallet.toLowerCase()) {
+        if (!isArbOperator && (typeof body.reviewer !== "string" || body.reviewer.toLowerCase() !== wallet.toLowerCase())) {
           throw httpError(403, "Recusal must be signed by the recusing reviewer");
+        }
+        if (typeof body.reviewer !== "string" || !ADDRESS_RE.test(body.reviewer)) {
+          throw httpError(400, "Invalid reviewer address");
         }
         const record = await recordRecusal(dealId, body.reviewer, String(body.reason ?? ""));
         return {
@@ -597,8 +608,14 @@ export function registerReviewRoutes(app: FastifyInstance, deps: ReviewRouteDeps
       await verifySignedRequest(req);
       const nowSeconds = Math.floor(Date.now() / 1_000);
       const chainDeal = await readChainDeal(deps, dealId);
-      let claimantBond = MIN_BOND_UNITS.toString();
-      let respondentBond = MIN_BOND_UNITS.toString();
+      const draftForDeal = await deps.store.getDraftByDeal(dealId);
+      const parsedDec = Number(chainDeal?.["tokenDecimals"] ?? draftForDeal?.terms?.["tokenDecimals"] ?? 6);
+      const defaultBond =
+        Number.isInteger(parsedDec) && parsedDec >= 6 && parsedDec <= 18
+          ? minBondUnits(parsedDec).toString()
+          : MIN_BOND_UNITS.toString();
+      let claimantBond = defaultBond;
+      let respondentBond = defaultBond;
       let source: "chain" | "estimated" = "estimated";
       const policies = policiesAddress();
       const withPolicy = deps.reader as unknown as {

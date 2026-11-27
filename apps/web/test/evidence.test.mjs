@@ -357,15 +357,41 @@ describe("evidence API wrappers (mocked fetch)", () => {
     await assert.rejects(() => postMessage("0xdeal", "   ", auth), /empty/);
     await assert.rejects(() => postMessage("0xdeal", "x".repeat(MAX_MESSAGE_LEN + 1), auth), /2000/);
 
-    const restore = await postRestoreCheck("0xdeal", auth, async () =>
-      jsonResponse(200, { ok: true, detail: "2 files verified" }),
-    );
+    const restore = await postRestoreCheck("0xdeal", "0xfilehash", auth, async (url, init) => {
+      assert.ok(url.endsWith("/deals/0xdeal/evidence/restore-check"));
+      assert.deepEqual(JSON.parse(new TextDecoder().decode(init.body)), { fileHash: "0xfilehash" });
+      return jsonResponse(200, { ok: true, recomputed: "0xfilehash" });
+    });
     assert.equal(restore.ok, true);
+    assert.match(restore.detail, /0xfilehash/);
+
+    const cats = await fetchCategories(auth, async () =>
+      jsonResponse(200, { categories: [CATEGORY] }),
+    );
+    assert.equal(cats.length, 1);
+    assert.equal(cats[0]?.id, "GAME_ITEM");
 
     const manifest = await fetchManifest("0xdeal", auth, async () =>
-      jsonResponse(200, { manifest: [], head: "0xhead" }),
+      jsonResponse(200, {
+        entries: [
+          {
+            seq: 1,
+            fileHash: "0xabc",
+            prevHash: "0x000",
+            kind: "dispute",
+            description: "proof",
+            uploader: "0x123",
+            at: "2026-01-01T00:00:00Z",
+            scan: { status: "clean", detail: "ok" },
+          },
+        ],
+        head: "0xhead",
+      }),
     );
     assert.equal(manifest.head, "0xhead");
+    assert.equal(manifest.manifest.length, 1);
+    assert.equal(manifest.manifest[0]?.scan, "clean");
+    assert.equal(manifest.manifest[0]?.uploadedAt, "2026-01-01T00:00:00Z");
   });
 });
 

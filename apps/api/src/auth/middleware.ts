@@ -106,7 +106,11 @@ function errorResponse(reply: FastifyReply, error: unknown): FastifyReply {
 
 /** Optional EIP-1271 verifier built from a configured auth RPC endpoint. */
 function contractWalletVerifier(env: NodeJS.ProcessEnv = process.env): ContractWalletVerifier | null {
-  const url = env["MIDMAN_AUTH_RPC_URL"] ?? env["AUTH_RPC_URL"];
+  const firstBaseRpc = (env["BASE_RPC_URLS"] ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .find(Boolean);
+  const url = env["MIDMAN_AUTH_RPC_URL"] ?? env["AUTH_RPC_URL"] ?? firstBaseRpc;
   if (!url || !url.trim()) return null;
   try {
     const client = createPublicClient({ transport: http(url.trim()) });
@@ -409,7 +413,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: RouteDeps): void 
 
   app.post("/auth/logout", async (req, reply) => {
     const session = req.session !== undefined ? req.session : readSession(req);
-    if (session) await revokeSessionNonce(session.nonce);
+    if (session) await revokeSessionNonce(session.nonce, session.expiresAt);
     clearSession(reply);
     return { ok: true };
   });

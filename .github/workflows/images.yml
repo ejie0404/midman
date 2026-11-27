@@ -1,0 +1,188 @@
+# Build and publish the midman Docker images to GHCR, then optionally deploy.
+#
+# Images (all built from the repo root as build context):
+#   ghcr.io/ejie0404/midman-api     <- deploy/docker/api.Dockerfile
+#   ghcr.io/ejie0404/midman-worker  <- deploy/docker/worker.Dockerfile
+#   ghcr.io/ejie0404/midman-web     <- deploy/docker/web.Dockerfile
+#
+# Jobs:
+#   verify  - install, build, typecheck and test the workspace. Images are never
+#             built from a broken tree.
+#   images  - matrix build/push of the three images (needs: verify).
+#   deploy  - optional; runs only on push to main when DEPLOY_ENABLED is 'true'.
+#
+# Repository settings required:
+#   Variables (Settings > Secrets and variables > Actions > Variables):
+#     DEPLOY_ENABLED              'true' to enable the deploy job (optional)
+#     NEXT_PUBLIC_CHAIN_ID        web build arg
+#     NEXT_PUBLIC_RPC_URL         web build arg
+#     NEXT_PUBLIC_RPC_URLS        web build arg
+#     NEXT_PUBLIC_RPC_URLS_JSON   web build arg
+#     NEXT_PUBLIC_HUB_ADDRESS     web build arg
+#     NEXT_PUBLIC_USDC_ADDRESS    web build arg
+#     NEXT_PUBLIC_EXPLORER_URL    web build arg
+#     NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID  web build arg
+#     NEXT_PUBLIC_EVIDENCE_AUTH_DOMAIN      web build arg (optional; matches EVIDENCE_AUTH_DOMAIN)
+#     MIDMAN_API_INTERNAL_URL     web build arg (optional; defaults to http://api:3001)
+#   Secrets (only needed for the deploy job):
+#     VPS_HOST, VPS_USER, VPS_SSH_KEY
+#   GITHUB_TOKEN is provided automatically and is used to push to GHCR.
+#
+# About the NEXT_PUBLIC_* values:
+#   They are PUBLIC values, which is why they are repository variables and not
+#   secrets. Next.js inlines every NEXT_PUBLIC_* value into the client JavaScript
+#   bundle at BUILD time, so they are baked into the web image. Changing one
+#   requires rebuilding and republishing the web image; restarting a container
+#   with a different environment will not change what the browser runs.
+#
+# One web image corresponds to one chain: the chain id, RPC endpoints, hub and
+# USDC addresses and explorer URL are fixed inside the image. Deploying the same
+# image to a different chain requires a separate web build with different
+# variables.
+#
+# Tags published per image:
+#   sha-<7-char commit sha>   every build
+#   <branch name>             branch pushes
+#   <semver>                  tag pushes (v1.2.3 -> 1.2.3)
+#   latest                    builds from main only
+
+name: images
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r build
+      - run: pnpm -r typecheck
+      - run: pnpm -r test
+
+  images:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: api
+            image: ghcr.io/ejie0404/midman-api
+            dockerfile: deploy/docker/api.Dockerfile
+            web: false
+          - name: worker
+            image: ghcr.io/ejie0404/midman-worker
+            dockerfile: deploy/docker/worker.Dockerfile
+            web: false
+          - name: web
+            image: ghcr.io/ejie0404/midman-web
+            dockerfile: deploy/docker/web.Dockerfile
+            web: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ matrix.image }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      # The web image needs its NEXT_PUBLIC_* build args (public values, see the
+      # header). Only this step passes build-args; api and worker use the step below.
+      - name: Build and push web image
+        if: matrix.web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+          build-args: |
+            NEXT_PUBLIC_CHAIN_ID=${{ vars.NEXT_PUBLIC_CHAIN_ID }}
+            NEXT_PUBLIC_RPC_URL=${{ vars.NEXT_PUBLIC_RPC_URL }}
+            NEXT_PUBLIC_RPC_URLS=${{ vars.NEXT_PUBLIC_RPC_URLS }}
+            NEXT_PUBLIC_RPC_URLS_JSON=${{ vars.NEXT_PUBLIC_RPC_URLS_JSON }}
+            NEXT_PUBLIC_HUB_ADDRESS=${{ vars.NEXT_PUBLIC_HUB_ADDRESS }}
+            NEXT_PUBLIC_USDC_ADDRESS=${{ vars.NEXT_PUBLIC_USDC_ADDRESS }}
+            NEXT_PUBLIC_EXPLORER_URL=${{ vars.NEXT_PUBLIC_EXPLORER_URL }}
+            NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID=${{ vars.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID }}
+            NEXT_PUBLIC_EVIDENCE_AUTH_DOMAIN=${{ vars.NEXT_PUBLIC_EVIDENCE_AUTH_DOMAIN }}
+            MIDMAN_API_INTERNAL_URL=${{ vars.MIDMAN_API_INTERNAL_URL || 'http://api:3001' }}
+
+      - name: Build and push image
+        if: ${{ !matrix.web }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  deploy:
+    needs: images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      # Same 7-character short sha that docker/metadata-action's type=sha tag uses.
+      - id: sha
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          # Pin the tag in deploy/.env (not just this shell) so a later manual
+          # `docker compose up` keeps running the same images; pull the repo
+          # first so compose/Caddyfile changes ship with the images.
+          script: |
+            set -e
+            git -C /opt/midman pull --ff-only
+            cd /opt/midman/deploy
+            sed -i "s/^MIDMAN_TAG=.*/MIDMAN_TAG=sha-${{ steps.sha.outputs.short }}/" .env
+            docker compose -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans
+            docker image prune -f

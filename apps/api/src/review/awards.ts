@@ -27,6 +27,7 @@ export interface DraftAwardInput {
   readonly sellerAwardUnits: string;
   readonly claimantBondUnits: string;
   readonly respondentBondUnits: string;
+  readonly tokenDecimals?: number;
   readonly evidenceCommitment: string;
   readonly origin: number;
   readonly rulingNonce: string;
@@ -197,7 +198,13 @@ export async function draftAward(input: DraftAwardInput): Promise<AwardDraft> {
 
   // P-03: arbitrators choose S only; Cb/Cs are derived, never negotiated.
   const { buyerCost, sellerCost } = partialBondCosts(principal, sellerAward, claimantBond, respondentBond);
-  const { earnedFee } = normalSettlement(principal, quotedFee, sellerAward, input.buyerFeeBps);
+  const { earnedFee } = normalSettlement(
+    principal,
+    quotedFee,
+    sellerAward,
+    input.buyerFeeBps,
+    input.tokenDecimals ?? 6,
+  );
 
   const domain = {
     name: "MidmanEscrow",

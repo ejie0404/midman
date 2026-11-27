@@ -31,8 +31,7 @@ import {
   type Hex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { base } from "viem/chains";
-import { HUB_ABI, type ChainReader, type TransactionReceipt } from "@midman/chain";
+import { chainForId, HUB_ABI, type ChainReader, type TransactionReceipt } from "@midman/chain";
 import { auditLog, type RelayJob, type Store } from "@midman/store";
 import { estimateGasWithBuffer, type GasClient, type GasEstimate } from "./gas.js";
 import { AbuseControls } from "./abuse.js";
@@ -207,6 +206,7 @@ export interface HardeningSponsor {
   readonly key: string | null;
   readonly rpcUrl: string | null;
   readonly dailyCapTxs: number;
+  readonly chainId?: number;
 }
 
 export type CalldataBuilder = (action: string, dealId: Hash, params: Record<string, unknown>) => Hash | null;
@@ -788,7 +788,7 @@ export class RelayProcessor {
     if (this.gasClient) return this.gasClient;
     const url = this.writeUrl();
     if (!url) return null;
-    this.gasClient = createPublicClient({ chain: base, transport: http(url) });
+    this.gasClient = createPublicClient({ chain: chainForId(this.sponsor?.chainId), transport: http(url) });
     return this.gasClient;
   }
 
@@ -828,6 +828,7 @@ export class RelayProcessor {
  * risks duplicate hashes, so receipts — not retries — resolve outcomes). */
 function createProductionTransport(sponsor: HardeningSponsor, rpcPool: RpcPool | null): RelayTransport {
   const account = privateKeyToAccount(sponsor.key as Hex);
+  const chain = chainForId(sponsor.chainId);
   const pickUrl = (): string => {
     if (rpcPool) {
       const healthy = rpcPool.healthyUrls();
@@ -841,7 +842,7 @@ function createProductionTransport(sponsor: HardeningSponsor, rpcPool: RpcPool |
   return {
     async getNonce(): Promise<number> {
       const read = async (url: string): Promise<number> => {
-        const client = createPublicClient({ chain: base, transport: http(url) });
+        const client = createPublicClient({ chain, transport: http(url) });
         return client.getTransactionCount({ address: account.address, blockTag: "pending" });
       };
       if (rpcPool) return rpcPool.read(read);
@@ -849,11 +850,11 @@ function createProductionTransport(sponsor: HardeningSponsor, rpcPool: RpcPool |
     },
     async send(tx: RelayTxRequest): Promise<Hash> {
       const url = pickUrl();
-      const wallet = createWalletClient({ account, chain: base, transport: http(url) });
+      const wallet = createWalletClient({ account, chain, transport: http(url) });
       try {
         return await wallet.sendTransaction({
           account,
-          chain: base,
+          chain,
           to: tx.to,
           data: tx.data,
           nonce: tx.nonce,
@@ -868,10 +869,10 @@ function createProductionTransport(sponsor: HardeningSponsor, rpcPool: RpcPool |
     },
     async sign(tx: RelayTxRequest): Promise<SignedRelayTx> {
       const url = pickUrl();
-      const wallet = createWalletClient({ account, chain: base, transport: http(url) });
+      const wallet = createWalletClient({ account, chain, transport: http(url) });
       const request = await wallet.prepareTransactionRequest({
         account,
-        chain: base,
+        chain,
         to: tx.to,
         data: tx.data,
         nonce: tx.nonce,
@@ -884,7 +885,7 @@ function createProductionTransport(sponsor: HardeningSponsor, rpcPool: RpcPool |
     },
     async sendRaw(raw: Hex): Promise<Hash> {
       const url = pickUrl();
-      const client = createPublicClient({ chain: base, transport: http(url) });
+      const client = createPublicClient({ chain, transport: http(url) });
       try {
         return await client.sendRawTransaction({ serializedTransaction: raw });
       } catch (error) {

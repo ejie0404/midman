@@ -22,6 +22,7 @@ import {
   type CategoryDef,
 } from "../../../../lib/evidence";
 import { formatSpan, formatUnixDate } from "../../../../lib/money";
+import { dealTokenMeta, txExplorerHref } from "../../../../lib/tokenMeta";
 import { friendlyError } from "../../../../lib/errors";
 import { useDeal } from "../../../components/useDeal";
 import { useSession } from "../../../components/useSession";
@@ -29,8 +30,6 @@ import { connectEvidenceAuth } from "../../../components/evidenceAuth";
 import DealShell, { chainPhaseOf, roleOf } from "../../../components/DealShell";
 import Countdown from "../../../components/Countdown";
 import { Button, ButtonLink, Callout, Card, Field } from "../../../components/ui";
-
-const EXPLORER = process.env["NEXT_PUBLIC_EXPLORER_URL"] ?? "https://basescan.org";
 
 export default function DeliverPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: rawId } = use(params);
@@ -130,24 +129,31 @@ export default function DeliverPage({ params }: { params: Promise<{ id: string }
 
   async function markRelayed() {
     const { nonce, expiresAt, sig } = await signIntent();
+    const meta = dealTokenMeta(terms);
     const res = await relaySubmit(`deliver-${view.dealId!.slice(2, 14)}-${Date.now()}`, "markDelivered", {
       dealId: view.dealId,
+      chainId: meta.chainId,
       manifestHash: manifest,
       nonce,
       expiresAt: expiresAt.toString(),
       sig,
     });
     setPending(null);
-    setDone(`Submitted (${res.status}). The deal page updates once it lands on Base, usually within a minute.`);
+    setDone(`Submitted (${res.status}). The deal page updates once it lands on ${meta.chainName}, usually within a minute.`);
   }
 
   async function markDirect() {
     const { nonce, expiresAt, sig } = await signIntent();
-    const hash = await sendDirect(terms!.hub as Hash, encodeMarkDelivered(view.dealId as Hash, manifest!, nonce, expiresAt, sig));
+    const meta = dealTokenMeta(terms);
+    const hash = await sendDirect(
+      terms!.hub as Hash,
+      encodeMarkDelivered(view.dealId as Hash, manifest!, nonce, expiresAt, sig),
+      meta.chainId,
+    );
     setPending("Waiting for inclusion…");
-    await waitForInclusion(hash);
+    await waitForInclusion(hash, meta.chainId);
     setPending(null);
-    setDone(`Delivered on chain. View the transaction: ${EXPLORER}/tx/${hash}`);
+    setDone(`Delivered on chain. View the transaction: ${txExplorerHref(meta.chainId, hash)}`);
   }
 
   const back = `/deals/${encodeURIComponent(id)}`;

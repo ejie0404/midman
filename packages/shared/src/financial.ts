@@ -9,6 +9,33 @@ export const FEE_DENOMINATOR = 10_000n;
 export const FEE_ALLOCATIONS_BPS = [0, 5_000, 10_000] as const;
 export type FeeAllocationBps = (typeof FEE_ALLOCATIONS_BPS)[number];
 
+export function scaleForDecimals(decimals: number = USDC_DECIMALS): bigint {
+  if (!Number.isInteger(decimals) || decimals < 6 || decimals > 18) {
+    throw new RangeError(`Unsupported token decimals: ${decimals}`);
+  }
+  return 10n ** BigInt(decimals - 6);
+}
+
+export function minPrincipalUnits(decimals: number = USDC_DECIMALS): bigint {
+  return MIN_PRINCIPAL_UNITS * scaleForDecimals(decimals);
+}
+
+export function minQuotedFeeUnits(decimals: number = USDC_DECIMALS): bigint {
+  return MIN_QUOTED_FEE_UNITS * scaleForDecimals(decimals);
+}
+
+export function minBondUnits(decimals: number = USDC_DECIMALS): bigint {
+  return MIN_BOND_UNITS * scaleForDecimals(decimals);
+}
+
+/** Convert smallest token units (decimals 6..18) up to conservative 6-decimal USD integer units. */
+export function toUsd6Units(units: bigint, decimals: number = USDC_DECIMALS): bigint {
+  if (units < 0n) throw new RangeError("Negative units");
+  const scale = scaleForDecimals(decimals);
+  if (scale === 1n) return units;
+  return (units + scale - 1n) / scale;
+}
+
 export const SELF_RESOLUTION_SECONDS = 86_400;
 export const ESCALATION_WINDOW_SECONDS = 86_400;
 export const RESPONDENT_EVIDENCE_SECONDS = 86_400;
@@ -41,12 +68,18 @@ export function feeRateBps(durationSeconds: number): number {
   throw new Error("No fee tier");
 }
 
-// P-01: F = max(500_000, ceil(P * rateBps / 10_000))
-export function quoteFee(principalUnits: bigint, durationSeconds: number): bigint {
-  if (principalUnits < MIN_PRINCIPAL_UNITS) throw new RangeError("Below minimum principal");
+// P-01: F = max(0.50 USD, ceil(P * rateBps / 10_000))
+export function quoteFee(
+  principalUnits: bigint,
+  durationSeconds: number,
+  decimals: number = USDC_DECIMALS,
+): bigint {
+  const minPrincipal = minPrincipalUnits(decimals);
+  const minFee = minQuotedFeeUnits(decimals);
+  if (principalUnits < minPrincipal) throw new RangeError("Below minimum principal");
   const rate = BigInt(feeRateBps(durationSeconds));
   const ceilQuotient = (principalUnits * rate + 10_000n - 1n) / 10_000n;
-  const fee = ceilQuotient > MIN_QUOTED_FEE_UNITS ? ceilQuotient : MIN_QUOTED_FEE_UNITS;
+  const fee = ceilQuotient > minFee ? ceilQuotient : minFee;
   if (fee > principalUnits) throw new RangeError("Quoted fee exceeds principal");
   return fee;
 }
@@ -67,9 +100,12 @@ export function normalSettlement(
   quotedFee: bigint,
   sellerAward: bigint,
   buyerFeeBps: FeeAllocationBps,
+  decimals: number = USDC_DECIMALS,
 ): NormalSettlement {
-  if (principal < MIN_PRINCIPAL_UNITS) throw new RangeError("Below minimum principal");
-  if (quotedFee < MIN_QUOTED_FEE_UNITS || quotedFee > principal) throw new RangeError("Invalid quoted fee");
+  const minPrincipal = minPrincipalUnits(decimals);
+  const minFee = minQuotedFeeUnits(decimals);
+  if (principal < minPrincipal) throw new RangeError("Below minimum principal");
+  if (quotedFee < minFee || quotedFee > principal) throw new RangeError("Invalid quoted fee");
   if (sellerAward < 0n || sellerAward > principal) throw new RangeError("Invalid seller award");
   if (!FEE_ALLOCATIONS_BPS.includes(buyerFeeBps)) throw new RangeError("Invalid fee allocation");
   const b = BigInt(buyerFeeBps);

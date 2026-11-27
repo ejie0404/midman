@@ -114,8 +114,9 @@ const revokedNonces = new Set<string>();
  * before returning, so a caller that awaits this can rely on the revocation
  * being visible to every API instance immediately afterwards.
  */
-export async function revokeSessionNonce(nonce: string): Promise<void> {
-  await getAuthPersistence().revokeSession(nonce);
+export async function revokeSessionNonce(nonce: string, expiresAtSeconds?: number): Promise<void> {
+  const ttlSeconds = expiresAtSeconds ?? Math.floor(Date.now() / 1_000) + SESSION_ABSOLUTE_SECONDS;
+  await getAuthPersistence().revokeSession(nonce, new Date(ttlSeconds * 1_000).toISOString());
   revokedNonces.add(nonce);
 }
 

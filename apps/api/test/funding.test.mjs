@@ -614,5 +614,28 @@ describe("gasless deposit parameters", () => {
     assert.equal(bundle.payment3009.validBefore, String(NOW + 3_600));
     // Exactly the nonce MidmanHub.fund() derives: keccak256(abi.encode(dealId, digest, paymentSalt)).
     assert.equal(bundle.payment3009.nonce, paymentNonce(terms.dealId, agreementDigest, bundle.payment3009.paymentSalt));
+    assert.equal(bundle.supportsEip3009, true);
+    assert.equal(bundle.tokenSymbol, "USDC");
+    assert.equal(bundle.tokenDecimals, 6);
+  });
+
+  it("omits EIP-3009 parameters for allowance-only tokens such as BSC USDT (18 decimals)", async () => {
+    const BSC_USDT = "0x55d398326f99059fF775485246999027B3197955";
+    const { store, id } = await makeDraft({
+      chainId: 56,
+      token: BSC_USDT,
+      tokenSymbol: "USDT",
+      tokenDecimals: 18,
+      principalUnits: (100n * 10n ** 18n).toString(),
+    });
+    const deps = { store, reader: null, indexer: null, hub: HUB, usdc: USDC, chainId: CHAIN_ID, rpcConfigured: false };
+    const bundle = await buildFundingBundle(store, deps, id, NOW);
+    assert.equal(bundle.chainId, 56);
+    assert.equal(bundle.token, BSC_USDT);
+    assert.equal(bundle.tokenSymbol, "USDT");
+    assert.equal(bundle.tokenDecimals, 18);
+    assert.equal(bundle.supportsEip3009, false);
+    assert.equal(bundle.payment3009, null);
+    assert.equal(bundle.fundedUnits, (1005n * 10n ** 17n).toString());
   });
 });

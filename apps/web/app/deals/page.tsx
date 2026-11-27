@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { getMyDeals, type MyDeal } from "../../lib/api";
 import { formatAmount } from "../../lib/money";
+import { dealTokenMeta } from "../../lib/tokenMeta";
 import { categoryLabel, dealStage, isYourMove, shortAddress } from "../../lib/dealPhase";
 import { useSession } from "../components/useSession";
 import { Button, ButtonLink, Callout, Chip, Icon, Segmented } from "../components/ui";
@@ -22,6 +23,12 @@ const FILTERS: { value: Filter; label: string }[] = [
 function DealRow({ deal }: { deal: MyDeal }) {
   const stage = dealStage(deal.chainPhase, deal.status);
   const yourMove = isYourMove(stage, deal.role);
+  const meta = dealTokenMeta({
+    ...(deal.chainId ? { chainId: String(deal.chainId) } : {}),
+    ...(deal.token ? { token: deal.token } : {}),
+    ...(deal.tokenSymbol ? { tokenSymbol: deal.tokenSymbol } : {}),
+    ...(deal.tokenDecimals ? { tokenDecimals: String(deal.tokenDecimals) } : {}),
+  });
   return (
     <a href={`/deals/${encodeURIComponent(deal.draftId)}`} className="card card-link">
       <div className="row spread" style={{ alignItems: "flex-start" }}>
@@ -33,7 +40,7 @@ function DealRow({ deal }: { deal: MyDeal }) {
           </div>
           <p className="small muted" style={{ margin: "6px 0 0" }}>
             You are the {deal.role === "creator" ? "creator" : deal.role} · with{" "}
-            <span className="mono">{shortAddress(deal.counterparty)}</span>
+            <span className="mono">{shortAddress(deal.counterparty)}</span> · {meta.chainName}
           </p>
           <p className="small muted" style={{ margin: "4px 0 0" }}>
             {stage.summary}
@@ -41,9 +48,9 @@ function DealRow({ deal }: { deal: MyDeal }) {
         </div>
         <div style={{ textAlign: "right" }}>
           <div className="amount" style={{ fontSize: "1.15rem" }}>
-            {deal.principalUnits ? formatAmount(deal.principalUnits) : "—"}
+            {deal.principalUnits ? formatAmount(deal.principalUnits, meta.decimals) : "—"}
           </div>
-          <div className="small muted">USDC</div>
+          <div className="small muted">{meta.symbol}</div>
         </div>
       </div>
     </a>

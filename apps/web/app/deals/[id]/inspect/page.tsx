@@ -10,6 +10,7 @@ import { relaySubmit } from "../../../../lib/api";
 import {
   encodeApproveSeller,
   encodeRefundBuyer,
+  ensureChain,
   getAccount,
   randomBytes32,
   sendDirect,
@@ -17,12 +18,14 @@ import {
   waitForInclusion,
 } from "../../../../lib/wallet";
 import { formatAmount, formatUnixDate } from "../../../../lib/money";
+import { dealTokenMeta } from "../../../../lib/tokenMeta";
 import { friendlyError } from "../../../../lib/errors";
 import { useDeal } from "../../../components/useDeal";
 import { useSession } from "../../../components/useSession";
 import DealShell, { chainPhaseOf, roleOf } from "../../../components/DealShell";
 import Countdown from "../../../components/Countdown";
 import DisputeButton from "../../../components/DisputeButton";
+import DisputeActions from "../../../components/DisputeActions";
 import DisputeProgress from "../../../components/DisputeProgress";
 import SettlementProposals from "../../../components/SettlementProposals";
 import { Button, ButtonLink, Callout, Card } from "../../../components/ui";
@@ -51,6 +54,7 @@ export default function InspectPage({ params }: { params: Promise<{ id: string }
   const role = roleOf(view, session?.wallet);
   const phase = chainPhaseOf(view);
   const terms = view.terms;
+  const meta = dealTokenMeta(terms);
   const digest = terms?.["agreementDigest"] as Hash | undefined;
   const inspectionEnds =
     view.dealStatus?.deliveredAt && terms ? Number(view.dealStatus.deliveredAt) + Number(terms.inspectionSeconds) : null;
@@ -61,6 +65,7 @@ export default function InspectPage({ params }: { params: Promise<{ id: string }
     try {
       if (!terms || !view.dealId || !digest) throw new Error("Deal data is incomplete. Reload the page.");
       await ensureWallet();
+      await ensureChain(meta.chainId);
       const account = (await getAccount()) as Address;
       const actor = (kind === "approveSeller" ? terms.buyer : terms.seller) as Address;
       if (account.toLowerCase() !== actor.toLowerCase()) {
@@ -76,10 +81,10 @@ export default function InspectPage({ params }: { params: Promise<{ id: string }
           kind === "approveSeller"
             ? encodeApproveSeller(dealId, ZERO_HASH, nonce, expiresAt, "0x")
             : encodeRefundBuyer(dealId, ZERO_HASH, nonce, expiresAt, "0x");
-        const hash = await sendDirect(hub, data);
-        await waitForInclusion(hash);
+        const hash = await sendDirect(hub, data, meta.chainId);
+        await waitForInclusion(hash, meta.chainId);
       } else {
-        const sig = await signSettle(kind, hub, Number(terms.chainId), {
+        const sig = await signSettle(kind, hub, meta.chainId, {
           dealId,
           agreementDigest: digest,
           actor,
@@ -89,6 +94,7 @@ export default function InspectPage({ params }: { params: Promise<{ id: string }
         });
         await relaySubmit(`${kind}-${dealId.slice(2, 14)}-${Date.now()}`, kind, {
           dealId,
+          chainId: meta.chainId,
           terminalPolicyVersion: ZERO_HASH,
           nonce,
           expiresAt: expiresAt.toString(),
@@ -159,7 +165,8 @@ export default function InspectPage({ params }: { params: Promise<{ id: string }
           {role === "buyer" ? (
             <Card title="Happy with what you received?">
               <p className="small muted">
-                Releasing pays the seller {terms ? formatAmount(view.quote?.sellerClaim ?? terms.principalUnits) : ""} USDC
+                Releasing pays the seller{" "}
+                {terms ? `${formatAmount(view.quote?.sellerClaim ?? terms.principalUnits, meta.decimals)} ${meta.symbol}` : ""}{" "}
                 now. This can&apos;t be undone.
               </p>
               {confirming === "approveSeller" ? (
@@ -210,12 +217,34 @@ export default function InspectPage({ params }: { params: Promise<{ id: string }
                 <>
                   <p className="small muted">
                     Opening a dispute freezes the deal for free (once per deal). You and the seller then have 24 hours to
-                    agree; after that you can escalate to an independent panel with a 5 USDC bond.
+                    agree; after that you can escalate to an independent panel with a 5 {meta.symbol} bond.
                   </p>
-                  <DisputeButton dealId={view.dealId as Hash} hub={terms.hub as Address} chainId={Number(terms.chainId)} agreementDigest={digest} />
+                  <DisputeButton
+                    dealId={view.dealId as Hash}
+                    hub={terms.hub as Address}
+                    chainId={meta.chainId}
+                    agreementDigest={digest}
+                    tokenSymbol={meta.symbol}
+                  />
                 </>
               )}
             </Card>
+          ) : null}
+
+          {inDispute && view.dealId && terms && digest && role ? (
+            <DisputeActions
+              dealId={view.dealId as Hash}
+              agreementDigest={digest}
+              hub={terms.hub as Address}
+              token={terms.token as Address}
+              chainId={meta.chainId}
+              tokenDecimals={meta.decimals}
+              tokenSymbol={meta.symbol}
+              phase={phase ?? ""}
+              role={role}
+              bondPolicyId={(terms["policy:bond"] ?? ZERO_HASH) as Hash}
+              disputeOpenedAt={view.dealStatus?.disputeOpenedAt}
+            />
           ) : null}
 
           {inDispute && view.dealId && terms && digest ? (
@@ -223,11 +252,13 @@ export default function InspectPage({ params }: { params: Promise<{ id: string }
               dealId={view.dealId as Hash}
               agreementDigest={digest}
               hub={terms.hub as Address}
-              chainId={Number(terms.chainId)}
+              chainId={meta.chainId}
               principalUnits={terms.principalUnits}
               quotedFeeUnits={terms.quotedFeeUnits}
               buyerFeeBps={terms.buyerFeeBps === "0" ? 0 : terms.buyerFeeBps === "10000" ? 10000 : 5000}
               phase={phase ?? ""}
+              tokenDecimals={meta.decimals}
+              tokenSymbol={meta.symbol}
               settlementNonce={view.dealStatus?.settlementNonce}
             />
           ) : null}

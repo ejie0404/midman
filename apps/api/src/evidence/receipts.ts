@@ -244,10 +244,12 @@ function scanViaClamAv(host: string, port: number, bytes: Uint8Array): Promise<M
  * 'deferred' (recorded in the manifest as such).
  */
 export async function scanBytes(bytes: Uint8Array, _filename = "upload.bin"): Promise<MalwareScan> {
-  // Test/harness seam: force a verdict without a ClamAV socket (no network).
-  const forced = (process.env["EVIDENCE_SCAN_FORCE"] ?? "").trim();
-  if (forced === "clean" || forced === "infected" || forced === "deferred" || forced === "error") {
-    return { status: forced, detail: `forced by EVIDENCE_SCAN_FORCE=${forced} (no scan performed)` };
+  // Test/harness seam: force a verdict without a ClamAV socket (never in production).
+  if (process.env["NODE_ENV"] !== "production") {
+    const forced = (process.env["EVIDENCE_SCAN_FORCE"] ?? "").trim();
+    if (forced === "clean" || forced === "infected" || forced === "deferred" || forced === "error") {
+      return { status: forced, detail: `forced by EVIDENCE_SCAN_FORCE=${forced} (no scan performed)` };
+    }
   }
   const host = (process.env["CLAMAV_HOST"] ?? "").trim();
   if (host === "") {

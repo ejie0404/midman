@@ -8,6 +8,7 @@ import type { ReactNode } from "react";
 import type { DealView } from "./useDeal";
 import { useSession } from "./useSession";
 import { formatAmount } from "../../lib/money";
+import { dealTokenMeta } from "../../lib/tokenMeta";
 import { categoryLabel, dealStage } from "../../lib/dealPhase";
 import { Button, ButtonLink, Callout, Chip, Icon } from "./ui";
 
@@ -82,6 +83,7 @@ export default function DealShell({
   }
 
   const stage = dealStage(chainPhaseOf(view), view.draftStatus);
+  const tokenMeta = view.terms ? dealTokenMeta(view.terms) : null;
   return (
     <main className="container container-narrow page stack" style={{ gap: 20 }}>
       <div>
@@ -89,11 +91,12 @@ export default function DealShell({
           ← Back to deal
         </a>
         <h1 style={{ margin: "6px 0 6px" }}>{title}</h1>
-        {view.terms ? (
+        {view.terms && tokenMeta ? (
           <div className="row" style={{ gap: 8 }}>
             <Chip tone={stage.tone}>{stage.label}</Chip>
             <span className="small muted">
-              {view.terms["title"] || categoryLabel(view.terms.category)} · {formatAmount(view.terms.principalUnits)} USDC
+              {view.terms["title"] || categoryLabel(view.terms.category)} ·{" "}
+              {formatAmount(view.terms.principalUnits, tokenMeta.decimals)} {tokenMeta.symbol} · {tokenMeta.chainName}
             </span>
           </div>
         ) : null}

@@ -7,11 +7,51 @@ import {
   http,
   decodeEventLog,
   type Address,
+  type Chain,
   type Hash,
   type Log,
 } from "viem";
-import { base } from "viem/chains";
+import {
+  arbitrum,
+  arbitrumSepolia,
+  base,
+  baseSepolia,
+  bsc,
+  bscTestnet,
+  mainnet,
+  optimism,
+  optimismSepolia,
+  polygon,
+  polygonAmoy,
+  sepolia,
+} from "viem/chains";
 import { HUB_ABI, POLICIES_ABI } from "./abi.js";
+
+const KNOWN_CHAINS: Record<number, Chain> = {
+  [base.id]: base,
+  [baseSepolia.id]: baseSepolia,
+  [arbitrum.id]: arbitrum,
+  [arbitrumSepolia.id]: arbitrumSepolia,
+  [optimism.id]: optimism,
+  [optimismSepolia.id]: optimismSepolia,
+  [polygon.id]: polygon,
+  [polygonAmoy.id]: polygonAmoy,
+  [bsc.id]: bsc,
+  [bscTestnet.id]: bscTestnet,
+  [mainnet.id]: mainnet,
+  [sepolia.id]: sepolia,
+};
+
+/** Resolve a viem Chain config for supported EVM networks or a custom chain id. */
+export function chainForId(chainId?: number): Chain {
+  let id = chainId;
+  if (id === undefined || !Number.isInteger(id) || id <= 0) {
+    const raw = typeof process !== "undefined" ? (process.env["BASE_CHAIN_ID"] ?? process.env["CHAIN_ID"]) : undefined;
+    const parsed = raw ? Number(raw) : NaN;
+    id = Number.isInteger(parsed) && parsed > 0 ? parsed : base.id;
+  }
+  return KNOWN_CHAINS[id] ?? { ...base, id };
+}
 
 export interface ChainLog {
   readonly blockNumber: bigint;
@@ -45,6 +85,7 @@ export interface ChainReader {
   getDeal(hub: Address, dealId: Hash): Promise<Record<string, bigint | string | boolean | number>>;
   getClaim(hub: Address, claimId: Hash): Promise<{ recipient: Address; amount: bigint }>;
   getLiabilities(hub: Address): Promise<bigint>;
+  getTokenLiabilities?(hub: Address, token: Address): Promise<bigint>;
   getTokenBalance(token: Address, account: Address): Promise<bigint>;
   // Phase 9 (additive): reviewer-panel + bond-policy views on the policies
   // registry. Epoch-scoped per P-07 rotation; queue-time checks are on-chain.
@@ -74,10 +115,10 @@ export interface ChainReader {
   }>;
 }
 
-export function createViemReader(rpcUrls: string[]): ChainReader {
+export function createViemReader(rpcUrls: string[], chainId?: number): ChainReader {
   const transports = rpcUrls.map((url) => http(url));
   const client = createPublicClient({
-    chain: base,
+    chain: chainForId(chainId),
     transport: transports.length > 1 ? fallback(transports) : transports[0]!,
   });
   const erc20Balance = [
@@ -182,6 +223,14 @@ export function createViemReader(rpcUrls: string[]): ChainReader {
         address: hub,
         abi: HUB_ABI,
         functionName: "totalLiabilities",
+      })) as bigint;
+    },
+    async getTokenLiabilities(hub: Address, token: Address): Promise<bigint> {
+      return (await client.readContract({
+        address: hub,
+        abi: HUB_ABI,
+        functionName: "totalLiabilitiesOf",
+        args: [token],
       })) as bigint;
     },
     async getTokenBalance(token: Address, account: Address): Promise<bigint> {

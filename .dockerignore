@@ -1,0 +1,36 @@
+# Build context is the repository root (docker build -f deploy/docker/<app>.Dockerfile .).
+# Keep images small and keep secrets, git metadata and local build output out.
+
+# Dependencies and build output (rebuilt inside the image).
+**/node_modules
+**/dist
+**/.next
+
+# Git metadata.
+.git
+
+# Secrets and local environment. Templates stay in the context.
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+apps/web/.env.local
+
+# Foundry: large submodule libraries and generated artifacts (not needed in images).
+packages/contracts/lib
+packages/contracts/out
+packages/contracts/cache
+packages/contracts/broadcast
+
+# Local data volumes and deployment-specific manifest.
+data
+deploy/manifest.31337.json
+
+# Documentation and logs.
+docs
+*.log
+
+# Test coverage output.
+coverage

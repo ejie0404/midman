@@ -31,6 +31,7 @@ import {
     FundingUnpauseProposed,
     FundingUnpaused,
     ExcessRescued,
+    ExcessTokenRescued,
     Paused,
     BadTerms,
     AlreadyFunded,
@@ -71,15 +72,26 @@ contract MidmanHub is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     IERC20 public immutable usdc;
+    uint8 public immutable usdcDecimals;
     MidmanPolicies public immutable policies;
 
     HubState internal state;
 
     constructor(address usdc_, address policies_) EIP712("MidmanEscrow", "1") {
         require(usdc_ != address(0) && policies_ != address(0), BadTerms());
-        require(IERC20Metadata(usdc_).decimals() == 6, BadTerms());
+        uint8 dec = IERC20Metadata(usdc_).decimals();
+        require(dec >= 6 && dec <= 18, BadTerms());
         usdc = IERC20(usdc_);
+        usdcDecimals = dec;
         policies = MidmanPolicies(policies_);
+        state.primaryToken = usdc_;
+    }
+
+    function _resolveToken(address token) internal view returns (bool allowed, uint8 dec, bool supports3009) {
+        (bool regAllowed, uint8 regDec, bool reg3009) = policies.supportedTokens(token);
+        if (regAllowed) return (true, regDec, reg3009);
+        if (token == address(usdc)) return (true, usdcDecimals, usdcDecimals == 6);
+        return (false, 0, false);
     }
 
     // ================= Signature helpers =================
@@ -156,6 +168,8 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         require(revoker == t.buyerAddress || revoker == t.sellerAddress, BadSig());
         if (msg.sender != revoker) {
             require(_now() < expiresAt, Expired());
+            require(!state.usedActionNonce[nonce], BadNonce());
+            state.usedActionNonce[nonce] = true;
             bytes32 rdigest = _hashTypedDataV4(
                 keccak256(abi.encode(MidmanDK.REVOKE_TYPEHASH, t.dealId, digest, revoker, nonce, expiresAt))
             );
@@ -180,7 +194,8 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         require(!state.usedAgreementNonce[t.nonce], BadNonce());
         require(t.factory == address(0) && t.implementation == address(0), BadTerms());
         require(t.custodyAddress == address(this), BadTerms());
-        require(t.token == address(usdc), BadTerms());
+        (bool tokenAllowed, uint8 dec, bool supports3009) = _resolveToken(t.token);
+        require(tokenAllowed, BadTerms());
         require(t.buyerAddress != t.sellerAddress, BadTerms());
         require(t.buyerAddress != address(0) && t.sellerAddress != address(0), BadTerms());
         require(
@@ -195,10 +210,10 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         _verify(t.buyerAddress, digest, sigBuyer);
         _verify(t.sellerAddress, digest, sigSeller);
 
-        require(t.principal >= Finance.MIN_PRINCIPAL, BadTerms());
+        require(t.principal >= Finance.minPrincipal(dec), BadTerms());
         require(t.buyerFeeBps == 0 || t.buyerFeeBps == 5_000 || t.buyerFeeBps == 10_000, BadTerms());
         uint32 duration = t.deliveryPeriodSeconds + t.inspectionPeriodSeconds;
-        require(t.quotedPlatformFee == Finance.ceilQuote(t.principal, duration), BadTerms());
+        require(t.quotedPlatformFee == Finance.ceilQuoteFor(t.principal, duration, dec), BadTerms());
         require(t.quotedPlatformFee <= t.principal, BadTerms());
 
         (bool feeExists,) = policies.feePolicies(t.feePolicyId);
@@ -249,8 +264,9 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         }
         (bool evExists,) = policies.evidencePolicies(t.evidencePolicyId);
         require(evExists, BadTerms());
-        (bool bondExists,,,) = policies.bondPolicies(t.bondPolicyId);
-        require(bondExists, BadTerms());
+        (bool bondExists,, uint256 cb, uint256 rb) = policies.bondPolicies(t.bondPolicyId);
+        uint256 minB = Finance.minBond(dec);
+        require(bondExists && cb >= minB && rb >= minB, BadTerms());
         (bool arbExists,, uint8 tiersAllowed) = policies.arbitrationPolicies(t.arbitrationPolicyId);
         require(arbExists, BadTerms());
         (bool outExists,,,) = policies.outagePolicies(t.outagePolicyId);
@@ -259,7 +275,8 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         require(escExists, BadTerms());
         require(t.platformFeeRecipient != address(0) && t.arbitrationCostRecipient != address(0), BadTerms());
 
-        uint8 tier = t.principal <= MidmanDK.TIER1_MAX ? 0 : (t.principal <= MidmanDK.TIER2_MAX ? 1 : 2);
+        uint256 scale = Finance.scaleFor(dec);
+        uint8 tier = t.principal <= MidmanDK.TIER1_MAX * scale ? 0 : (t.principal <= MidmanDK.TIER2_MAX * scale ? 1 : 2);
         require((tiersAllowed & (uint8(1) << tier)) != 0, BadTerms());
 
         require(!state.usedAdmissionNonce[admission.admissionNonce], BadNonce());
@@ -310,6 +327,8 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         d.arbitrationCostRecipient = t.arbitrationCostRecipient;
         d.fundedAt = _now();
         d.tier = tier;
+        d.token = t.token;
+        d.tokenDecimals = dec;
         if (tier == 0) {
             d.primaryQuorum = 2;
             d.fallbackQuorum = 2;
@@ -323,11 +342,13 @@ contract MidmanHub is EIP712, ReentrancyGuard {
             d.fallbackQuorum = 3;
             d.execDelay = 72 hours;
         }
-        state.ledger.escrow += fundedAmount;
+        state.tokenLedgers[t.token].escrow += fundedAmount;
+        if (t.token == address(usdc)) state.ledger.escrow += fundedAmount;
 
         if (pay.use3009) {
+            require(supports3009, BadTerms());
             bytes32 paymentNonce = keccak256(abi.encode(t.dealId, digest, pay.paymentSalt));
-            IEIP3009(address(usdc)).receiveWithAuthorization(
+            IEIP3009(t.token).receiveWithAuthorization(
                 t.buyerAddress, address(this), fundedAmount, pay.validAfter, pay.validBefore, paymentNonce, pay.v, pay.r, pay.s
             );
         } else {
@@ -349,7 +370,7 @@ contract MidmanHub is EIP712, ReentrancyGuard {
             );
             state.usedActionNonce[allowance.nonce] = true;
             _verify(t.buyerAddress, idigest, allowance.signature);
-            usdc.safeTransferFrom(t.buyerAddress, address(this), fundedAmount);
+            IERC20(t.token).safeTransferFrom(t.buyerAddress, address(this), fundedAmount);
         }
         emit DealFunded(t.dealId, digest, t.principal, fundedAmount);
     }
@@ -424,7 +445,18 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         ReserveAuth calldata reserve
     ) external nonReentrant {
         HubDispute.escalate(
-            state, policies, usdc, _sep(), dealId, collateralAmount, collateralSource, claimId, nonce, expiresAt, sig, reserve
+            state,
+            policies,
+            IERC20(state.deals[dealId].token),
+            _sep(),
+            dealId,
+            collateralAmount,
+            collateralSource,
+            claimId,
+            nonce,
+            expiresAt,
+            sig,
+            reserve
         );
     }
 
@@ -443,7 +475,18 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         ReserveAuth calldata reserve
     ) external nonReentrant {
         HubDispute.postRespondentBond(
-            state, policies, usdc, _sep(), dealId, amount, useExistingClaim, claimId, nonce, expiresAt, sig, reserve
+            state,
+            policies,
+            IERC20(state.deals[dealId].token),
+            _sep(),
+            dealId,
+            amount,
+            useExistingClaim,
+            claimId,
+            nonce,
+            expiresAt,
+            sig,
+            reserve
         );
     }
 
@@ -518,9 +561,11 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         require(c.amount > 0, NoClaim());
         uint256 amount = c.amount;
         address recipient = c.recipient;
+        address token = c.token != address(0) ? c.token : address(usdc);
         c.amount = 0;
-        state.ledger.claims -= amount;
-        usdc.safeTransfer(recipient, amount);
+        state.tokenLedgers[token].claims -= amount;
+        if (token == address(usdc)) state.ledger.claims -= amount;
+        IERC20(token).safeTransfer(recipient, amount);
         emit Claimed(dealId, kind, recipient, amount);
     }
 
@@ -556,10 +601,22 @@ contract MidmanHub is EIP712, ReentrancyGuard {
 
     // ================= Excess-only rescue =================
     function rescueExcess(uint256 amount) external onlyGovernance nonReentrant {
-        uint256 excess = usdc.balanceOf(address(this)) - totalLiabilities();
-        require(amount <= excess, NothingToRescue());
-        usdc.safeTransfer(policies.treasury(), amount);
+        _rescueExcessOf(address(usdc), amount);
         emit ExcessRescued(policies.treasury(), amount);
+    }
+
+    function rescueExcessOf(address token, uint256 amount) external onlyGovernance nonReentrant {
+        require(token != address(0), BadTerms());
+        _rescueExcessOf(token, amount);
+        emit ExcessTokenRescued(token, policies.treasury(), amount);
+        if (token == address(usdc)) emit ExcessRescued(policies.treasury(), amount);
+    }
+
+    function _rescueExcessOf(address token, uint256 amount) internal {
+        uint256 bal = IERC20(token).balanceOf(address(this));
+        uint256 liab = totalLiabilitiesOf(token);
+        require(bal >= liab && amount <= bal - liab, NothingToRescue());
+        IERC20(token).safeTransfer(policies.treasury(), amount);
     }
 
     // ================= Views =================
@@ -567,8 +624,20 @@ contract MidmanHub is EIP712, ReentrancyGuard {
         return state.ledger.escrow + state.ledger.bonds + state.ledger.claims;
     }
 
+    function totalLiabilitiesOf(address token) public view returns (uint256) {
+        return state.tokenLedgers[token].escrow + state.tokenLedgers[token].bonds + state.tokenLedgers[token].claims;
+    }
+
     function ledgerTotals() external view returns (uint256 escrow, uint256 bonds, uint256 claims) {
         return (state.ledger.escrow, state.ledger.bonds, state.ledger.claims);
+    }
+
+    function ledgerTotalsOf(address token) external view returns (uint256 escrow, uint256 bonds, uint256 claims) {
+        return (state.tokenLedgers[token].escrow, state.tokenLedgers[token].bonds, state.tokenLedgers[token].claims);
+    }
+
+    function getClaimToken(bytes32 claimId) external view returns (address) {
+        return state.claims[claimId].token;
     }
 
     function getDeal(bytes32 dealId) external view returns (Deal memory) {

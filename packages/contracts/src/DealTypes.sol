@@ -85,11 +85,14 @@ struct Deal {
     uint256 rulingBuyerCost;
     uint256 rulingSellerCost;
     bytes32 rulingDigest;
+    address token;
+    uint8 tokenDecimals;
 }
 
 struct Claim {
     address recipient;
     uint256 amount;
+    address token;
 }
 
 struct Ledger {
@@ -177,6 +180,8 @@ struct HubState {
     bool fundingPaused;
     uint64 pendingUnpauseAt;
     bool unpauseProposed;
+    address primaryToken;
+    mapping(address => Ledger) tokenLedgers;
 }
 
 /// @notice Locked domain identifiers, phases, claim kinds, typehashes and time
@@ -327,3 +332,4 @@ event FundingPaused();
 event FundingUnpauseProposed(uint64 effectiveAt);
 event FundingUnpaused();
 event ExcessRescued(address indexed to, uint256 amount);
+event ExcessTokenRescued(address indexed token, address indexed to, uint256 amount);

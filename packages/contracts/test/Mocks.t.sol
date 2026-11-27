@@ -145,3 +145,21 @@ contract MockFeed {
         if (down) latestStartedAt = block.timestamp;
     }
 }
+
+/// @notice Mintable ERC-20 with configurable decimals (e.g., 6 for USDT on
+/// Base/Arbitrum/Optimism/Polygon/Ethereum or 18 for BSC USDC/USDT), without EIP-3009.
+contract MockERC20Configurable is ERC20 {
+    uint8 private immutable _tokenDecimals;
+
+    constructor(string memory name_, string memory symbol_, uint8 decimals_) ERC20(name_, symbol_) {
+        _tokenDecimals = decimals_;
+    }
+
+    function decimals() public view override returns (uint8) {
+        return _tokenDecimals;
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+}

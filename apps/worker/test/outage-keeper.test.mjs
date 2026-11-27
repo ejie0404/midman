@@ -187,4 +187,23 @@ describe("outage keeper", () => {
     assert.equal(result.status, "unknown");
     assert.equal(result.alerts[0].id, "outage_watermark_unknown");
   });
+
+  it("treats chains without a sequencer feed (covered=true, head=0) as healthy", async () => {
+    const noFeedChain = {
+      async readWatermark() {
+        return {
+          policies: POLICIES,
+          lastAuditedRound: 0n,
+          headRound: 0n,
+          headUp: true,
+          covered: true,
+          nextRound: null,
+          nextUp: null,
+        };
+      },
+    };
+    const result = await run(noFeedChain, null, { behindSince: null }, 1000);
+    assert.equal(result.status, "covered");
+    assert.equal(result.alerts.length, 0);
+  });
 });

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { minBondUnits } from "@midman/shared";
 import { ApiError, relaySubmit } from "../../lib/api";
 import type { RequestSigner } from "../../lib/requestAuth";
 import {
@@ -41,6 +42,8 @@ export default function SettlementProposals({
   quotedFeeUnits,
   buyerFeeBps,
   phase,
+  tokenDecimals = 6,
+  tokenSymbol = "USDC",
   settlementNonce: settlementNonceProp,
 }: {
   dealId: string;
@@ -51,12 +54,15 @@ export default function SettlementProposals({
   quotedFeeUnits: string;
   buyerFeeBps: 0 | 5000 | 10000;
   phase: string;
+  tokenDecimals?: number | undefined;
+  tokenSymbol?: string | undefined;
   /** Live on-chain settlement nonce from the authoritative deal status. */
   settlementNonce?: string | undefined;
 }) {
+  const defaultBond = minBondUnits(tokenDecimals).toString();
   const [auth, setAuth] = useState<RequestSigner | null>(null);
-  const [claimantBond, setClaimantBond] = useState("5000000");
-  const [respondentBond, setRespondentBond] = useState("5000000");
+  const [claimantBond, setClaimantBond] = useState(defaultBond);
+  const [respondentBond, setRespondentBond] = useState(defaultBond);
   const [awardUsdc, setAwardUsdc] = useState("");
   const [nonce, setNonce] = useState(settlementNonceProp ?? "");
   const [proposals, setProposals] = useState<readonly SettlementProposal[]>([]);
@@ -126,9 +132,10 @@ export default function SettlementProposals({
         principalUnits,
         quotedFeeUnits,
         buyerFeeBps,
-        sellerAwardUnits: parseUSDC(awardUsdc),
+        sellerAwardUnits: parseUSDC(awardUsdc, tokenDecimals),
         claimantBondUnits: claimantBond,
         respondentBondUnits: respondentBond,
+        tokenDecimals,
       });
     } catch {
       return null;
@@ -144,11 +151,11 @@ export default function SettlementProposals({
     setMessage(null);
     setFailure(null);
     try {
-      if (awardUsdc.trim() === "") throw new Error("Enter S in USDC.");
+      if (awardUsdc.trim() === "") throw new Error(`Enter S in ${tokenSymbol}.`);
       if (!/^0x[0-9a-fA-F]{64}$/.test(nonce)) {
         throw new Error("A live on-chain settlement nonce is required — read it from the deal status; a random nonce is rejected.");
       }
-      const sellerAwardUnits = parseUSDC(awardUsdc);
+      const sellerAwardUnits = parseUSDC(awardUsdc, tokenDecimals);
       if (BigInt(sellerAwardUnits) > BigInt(principalUnits)) {
         throw new Error("S exceeds principal P — proposals are bounded to [0, P].");
       }
@@ -159,6 +166,7 @@ export default function SettlementProposals({
         sellerAwardUnits,
         claimantBondUnits: claimantBond,
         respondentBondUnits: respondentBond,
+        tokenDecimals,
       });
       // Sign the authoritative envelope FIRST, then publish the proposal. The
       // counterparty later countersigns the SAME envelope.
@@ -262,11 +270,11 @@ export default function SettlementProposals({
     setFailure(null);
     try {
       if (direct) {
-        const hash = await sendDirect(hub, pending.result.calldata as `0x${string}`);
+        const hash = await sendDirect(hub, pending.result.calldata as `0x${string}`, chainId);
         setMessage(`Direct mutualSettlement sent (${hash}) — pending until included.`);
       } else {
         const payload = pending.result.relayPayload;
-        const res = await relaySubmit(relayKeyOf(payload), payload.action, payload.params);
+        const res = await relaySubmit(relayKeyOf(payload), payload.action, { ...payload.params, chainId });
         setMessage(`Relay ${res.status} (key ${res.idempotencyKey}) — pending until included.`);
       }
       setPending(null);
@@ -300,7 +308,7 @@ export default function SettlementProposals({
 
       <h3 style={{ fontSize: 15 }}>Propose</h3>
       <label style={{ display: "block", fontSize: 14 }}>
-        Seller award S (USDC):
+        Seller award S ({tokenSymbol}):
         <input
           value={awardUsdc}
           onChange={(e) => setAwardUsdc(e.target.value)}
@@ -310,7 +318,7 @@ export default function SettlementProposals({
         />
       </label>
       <p style={{ fontSize: 13 }}>
-        Bond inputs (5 USDC minimums; auto-filled from escalation when available): claimant{" "}
+        Bond inputs (5 {tokenSymbol} minimums; auto-filled from escalation when available): claimant{" "}
         <input value={claimantBond} onChange={(e) => setClaimantBond(e.target.value)} style={{ width: 120 }} /> ·
         respondent <input value={respondentBond} onChange={(e) => setRespondentBond(e.target.value)} style={{ width: 120 }} />
       </p>
@@ -327,12 +335,13 @@ export default function SettlementProposals({
         <div style={ok}>
           <ul style={{ fontSize: 14, margin: 0 }}>
             <li>
-              Seller <Money units={preview.sellerClaimUnits} /> · Buyer <Money units={preview.buyerClaimUnits} /> ·
-              earned fee <Money units={preview.earnedFeeUnits} />
+              Seller <Money units={preview.sellerClaimUnits} decimals={tokenDecimals} symbol={tokenSymbol} /> · Buyer{" "}
+              <Money units={preview.buyerClaimUnits} decimals={tokenDecimals} symbol={tokenSymbol} /> · earned fee{" "}
+              <Money units={preview.earnedFeeUnits} decimals={tokenDecimals} symbol={tokenSymbol} />
             </li>
             <li>
-              Costs — buyer <Money units={preview.buyerCostUnits} /> · seller{" "}
-              <Money units={preview.sellerCostUnits} />
+              Costs — buyer <Money units={preview.buyerCostUnits} decimals={tokenDecimals} symbol={tokenSymbol} /> ·
+              seller <Money units={preview.sellerCostUnits} decimals={tokenDecimals} symbol={tokenSymbol} />
             </li>
             <li>Expected phase: auto ({phase || "unknown"} → {expectedPhase})</li>
           </ul>
@@ -349,8 +358,10 @@ export default function SettlementProposals({
         <ul style={{ fontSize: 14 }}>
           {proposals.map((proposal) => (
             <li key={proposal.id} style={{ marginBottom: 8 }}>
-              <span style={mono}>{proposal.id}</span>: S = <Money units={proposal.sellerAwardUnits} />, buyer cost{" "}
-              <Money units={proposal.buyerCostUnits} />, seller cost <Money units={proposal.sellerCostUnits} />
+              <span style={mono}>{proposal.id}</span>: S ={" "}
+              <Money units={proposal.sellerAwardUnits} decimals={tokenDecimals} symbol={tokenSymbol} />, buyer cost{" "}
+              <Money units={proposal.buyerCostUnits} decimals={tokenDecimals} symbol={tokenSymbol} />, seller cost{" "}
+              <Money units={proposal.sellerCostUnits} decimals={tokenDecimals} symbol={tokenSymbol} />
               {proposal.proposer ? (
                 <span>
                   {" "}

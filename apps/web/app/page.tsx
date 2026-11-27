@@ -32,7 +32,7 @@ const STEPS: { title: string; text: string }[] = [
 ];
 
 const PROTECTIONS: { icon: IconName; title: string; text: string }[] = [
-  { icon: "lock", title: "Held by a contract", text: "Funds are locked in the escrow contract on Base. Midman cannot spend them or change where they go." },
+  { icon: "lock", title: "Held by a contract", text: "Funds are locked in the escrow contract across BNB Smart Chain (BSC), Base, Polygon, Arbitrum, or Optimism. Midman cannot spend them or redirect payouts." },
   { icon: "pen", title: "Same terms, both signatures", text: "Price, deadlines and payout addresses are signed by both sides before any money moves." },
   { icon: "clock", title: "One free dispute", text: "During inspection the buyer can freeze the deal once, at no cost, and both sides get 24 hours to settle." },
   { icon: "scale", title: "Independent arbitration", text: "Unresolved disputes go to a five-member panel; larger deals need more signatures. A separate panel can veto a ruling." },
@@ -41,12 +41,13 @@ const PROTECTIONS: { icon: IconName; title: string; text: string }[] = [
 ];
 
 const FAQ: { q: string; a: string }[] = [
+  { q: "Which currencies and networks are supported?", a: "USDC and USDT on low-gas EVM networks: BNB Smart Chain (BSC), Base, Polygon, Arbitrum One, and Optimism." },
   { q: "What happens if the seller never delivers?", a: "When the delivery window ends without a delivery, the buyer can take a full refund, including their prepaid fee. No platform fee is charged on refunds." },
-  { q: "What if I'm not happy with what I received?", a: "Open a dispute before inspection ends. It freezes the deal and gives both sides 24 hours to agree. If you don't, the buyer can escalate to arbitration by posting a 5 USDC bond." },
-  { q: "Who holds the money?", a: "The escrow smart contract on Base. Payouts go only to the addresses both parties signed. Midman's admin powers are limited to pausing new deals." },
-  { q: "What does it cost?", a: "A fee from 0.25% to 2% depending on how long the deal runs (delivery plus inspection), with a 0.50 USDC minimum. The buyer pays by default; you can split it 50/50 or have the seller pay. Fees are only earned on money that reaches the seller." },
+  { q: "What if I'm not happy with what I received?", a: "Open a dispute before inspection ends. It freezes the deal and gives both sides 24 hours to agree. If you don't, the buyer can escalate to arbitration by posting a 5 USDC/USDT bond." },
+  { q: "Who holds the money?", a: "The escrow smart contract on your deal's network. Payouts go only to the addresses both parties signed. Midman's admin powers are limited to pausing new deals." },
+  { q: "What does it cost?", a: "A fee from 0.25% to 2% depending on how long the deal runs (delivery plus inspection), with a $0.50 minimum. The buyer pays by default; you can split it 50/50 or have the seller pay. Fees are only earned on money that reaches the seller." },
   { q: "What can I trade?", a: "Instant codes, game items and currency, game accounts, digital goods and services. Each category has a minimum inspection window, from 1 hour for instant codes to 24 hours for game accounts." },
-  { q: "Do I need ETH for gas?", a: "Most actions can be relayed for you: you sign with your wallet and the relayer submits the transaction. It can only do exactly what you signed." },
+  { q: "Do I need native gas tokens?", a: "Most actions can be relayed for you: you sign with your wallet and the relayer submits the transaction. It can only do exactly what you signed." },
 ];
 
 function FeeCalculator() {
@@ -55,7 +56,7 @@ function FeeCalculator() {
   const result = useMemo(() => {
     try {
       const units = BigInt(parseUSDC(amount || "0"));
-      if (units < 5_000_000n) return { error: "Minimum deal is 5.00 USDC" };
+      if (units < 5_000_000n) return { error: "Minimum deal is 5.00 USDC / USDT" };
       const fee = quoteFee(units, duration);
       return { fee, total: units + fee };
     } catch {
@@ -66,7 +67,7 @@ function FeeCalculator() {
   return (
     <Card title="Fee calculator">
       <div className="stack">
-        <Field label="Deal amount (USDC)" htmlFor="calc-amount">
+        <Field label="Deal amount (USDC / USDT)" htmlFor="calc-amount">
           <input id="calc-amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
         </Field>
         <Field label="Delivery + inspection time">
@@ -82,8 +83,8 @@ function FeeCalculator() {
         ) : (
           <KeyValues
             rows={[
-              { label: "Platform fee", value: `${formatAmount(result.fee!)} USDC` },
-              { label: "Buyer deposits (buyer pays fee)", value: `${formatAmount(result.total!)} USDC`, total: true },
+              { label: "Platform fee", value: `${formatAmount(result.fee!)} USDC/USDT` },
+              { label: "Buyer deposits (buyer pays fee)", value: `${formatAmount(result.total!)} USDC/USDT`, total: true },
             ]}
           />
         )}
@@ -128,11 +129,11 @@ export default function Home() {
       <section className="container hero">
         <div className="grid-2" style={{ alignItems: "center", gap: 40 }}>
           <div className="g-fade">
-            <span className="eyebrow">USDC escrow on Base</span>
+            <span className="eyebrow">USDC &amp; USDT escrow · BSC, Base, Polygon, Arbitrum &amp; Optimism</span>
             <h1 className="hero-title">Get paid. Or get your money back.</h1>
             <p className="hero-sub">
-              Midman holds USDC in an on-chain escrow until the deal is done. Both sides sign the same terms, the seller
-              delivers, the buyer releases, and an independent panel decides if something goes wrong.
+              Midman holds USDC or USDT in an on-chain escrow until the deal is done. Both sides sign the same terms,
+              the seller delivers, the buyer releases, and an independent panel decides if something goes wrong.
             </p>
             <div className="row">
               <ButtonLink href="/deals/new" size="lg">
@@ -144,7 +145,7 @@ export default function Home() {
             </div>
             <div className="row small muted" style={{ marginTop: 20, gap: 18 }}>
               <span className="row" style={{ gap: 6 }}>
-                <Icon name="check" size={15} /> From 5.00 USDC
+                <Icon name="check" size={15} /> From 5.00 USDC / USDT
               </span>
               <span className="row" style={{ gap: 6 }}>
                 <Icon name="check" size={15} /> Fees from 0.25%

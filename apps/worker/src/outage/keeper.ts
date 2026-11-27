@@ -20,8 +20,7 @@ import {
   type Hex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { base } from "viem/chains";
-import { HUB_ABI, POLICIES_ABI } from "@midman/chain";
+import { chainForId, HUB_ABI, POLICIES_ABI } from "@midman/chain";
 import type { Alert } from "../monitoring/thresholds.js";
 
 const FEED_ABI = [
@@ -193,8 +192,13 @@ export async function runOutageKeeper(options: KeeperOptions): Promise<KeeperRes
 }
 
 /** Live viem-backed chain view over the hub's policies registry and its feed. */
-export function createOutageChain(rpcUrls: string[], hub: Address, policiesOverride: Address | null): OutageChain {
-  const client = createPublicClient({ chain: base, transport: fallback(rpcUrls.map((url) => http(url))) });
+export function createOutageChain(
+  rpcUrls: string[],
+  hub: Address,
+  policiesOverride: Address | null,
+  chainId?: number,
+): OutageChain {
+  const client = createPublicClient({ chain: chainForId(chainId), transport: fallback(rpcUrls.map((url) => http(url))) });
   return {
     async readWatermark() {
       const policies =
@@ -202,6 +206,17 @@ export function createOutageChain(rpcUrls: string[], hub: Address, policiesOverr
       const read = (functionName: string, args: readonly unknown[] = []) =>
         client.readContract({ address: policies, abi: POLICIES_ABI, functionName, args } as never) as Promise<unknown>;
       const feed = (await read("sequencerFeed")) as Address;
+      if (feed === "0x0000000000000000000000000000000000000000") {
+        return {
+          policies,
+          lastAuditedRound: 0n,
+          headRound: 0n,
+          headUp: true,
+          covered: true,
+          nextRound: null,
+          nextUp: null,
+        };
+      }
       const lastAuditedRound = BigInt((await read("lastAuditedRound")) as bigint);
       const [headRound, headAnswer] = (await client.readContract({
         address: feed,
@@ -235,12 +250,13 @@ export function createOutageChain(rpcUrls: string[], hub: Address, policiesOverr
 }
 
 /** Keeper signer from KEEPER_KEY; null (alert-only) when unset. */
-export function createKeeperSubmitter(rpcUrls: string[], key: string | null): KeeperSubmitter | null {
+export function createKeeperSubmitter(rpcUrls: string[], key: string | null, chainId?: number): KeeperSubmitter | null {
   if (key === null || !/^0x[0-9a-fA-F]{64}$/.test(key.trim())) return null;
   const account = privateKeyToAccount(key.trim() as Hex);
+  const chain = chainForId(chainId);
   const transport = fallback(rpcUrls.map((url) => http(url)));
-  const wallet = createWalletClient({ account, chain: base, transport });
-  const client = createPublicClient({ chain: base, transport });
+  const wallet = createWalletClient({ account, chain, transport });
+  const client = createPublicClient({ chain, transport });
   return {
     async submit(policies, step) {
       const hash =
@@ -269,13 +285,22 @@ export function keeperFromEnv(
   rpcUrls: string[],
   hub: Address,
   env: NodeJS.ProcessEnv = process.env,
+  chainIdOverride?: number,
 ): { chain: OutageChain; submitter: KeeperSubmitter | null; maxLagSeconds: number } {
   const rawPolicies = (env["POLICIES_ADDRESS"] ?? "").trim();
   const policies = /^0x[0-9a-fA-F]{40}$/.test(rawPolicies) ? (rawPolicies as Address) : null;
   const lag = Number(env["OUTAGE_WATERMARK_MAX_LAG_SECONDS"] ?? DEFAULT_MAX_LAG_SECONDS);
+  const rawChainId = env["BASE_CHAIN_ID"] ?? env["CHAIN_ID"];
+  const parsedChainId = rawChainId ? Number(rawChainId) : NaN;
+  const chainId =
+    chainIdOverride !== undefined && Number.isInteger(chainIdOverride) && chainIdOverride > 0
+      ? chainIdOverride
+      : Number.isInteger(parsedChainId) && parsedChainId > 0
+        ? parsedChainId
+        : undefined;
   return {
-    chain: createOutageChain(rpcUrls, hub, policies),
-    submitter: createKeeperSubmitter(rpcUrls, env["KEEPER_KEY"] ?? null),
+    chain: createOutageChain(rpcUrls, hub, policies, chainId),
+    submitter: createKeeperSubmitter(rpcUrls, env["KEEPER_KEY"] ?? null, chainId),
     maxLagSeconds: Number.isFinite(lag) && lag >= 0 ? lag : DEFAULT_MAX_LAG_SECONDS,
   };
 }

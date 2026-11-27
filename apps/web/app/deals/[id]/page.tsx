@@ -9,6 +9,7 @@ import { use } from "react";
 import { useDeal } from "../../components/useDeal";
 import { useSession } from "../../components/useSession";
 import { formatAmount, formatSpan, formatUnixDate } from "../../../lib/money";
+import { dealTokenMeta } from "../../../lib/tokenMeta";
 import {
   DEAL_STEPS,
   categoryLabel,
@@ -95,6 +96,7 @@ export default function DealRoom({ params }: { params: Promise<{ id: string }> }
   const title = terms?.["title"] || categoryLabel(terms?.category);
   const agreementText = terms?.["agreementText"];
   const states = stepStates(stage);
+  const meta = dealTokenMeta(terms);
 
   return (
     <main className="container page">
@@ -107,15 +109,17 @@ export default function DealRoom({ params }: { params: Promise<{ id: string }> }
           <div className="row" style={{ gap: 8 }}>
             <Chip tone={stage.tone}>{stage.label}</Chip>
             <span className="small muted">
-              {categoryLabel(terms?.category)}
+              {categoryLabel(terms?.category)} · {meta.chainName}
               {role ? ` · you are the ${role}` : ""}
             </span>
           </div>
         </div>
         {terms ? (
           <div style={{ textAlign: "right" }}>
-            <div className="amount amount-lg">{formatAmount(terms.principalUnits)}</div>
-            <div className="small muted">USDC</div>
+            <div className="amount amount-lg">{formatAmount(terms.principalUnits, meta.decimals)}</div>
+            <div className="small muted">
+              {meta.symbol} · {meta.chainName}
+            </div>
           </div>
         ) : null}
       </div>
@@ -187,11 +191,17 @@ export default function DealRoom({ params }: { params: Promise<{ id: string }> }
             <Card title="Money">
               <KeyValues
                 rows={[
-                  { label: "Price", value: `${formatAmount(terms.principalUnits)} USDC` },
-                  { label: "Platform fee", value: `${formatAmount(terms.quotedFeeUnits)} USDC` },
-                  { label: "Buyer deposits", value: `${formatAmount(terms.fundedUnits)} USDC` },
+                  { label: "Price", value: `${formatAmount(terms.principalUnits, meta.decimals)} ${meta.symbol}` },
+                  { label: "Platform fee", value: `${formatAmount(terms.quotedFeeUnits, meta.decimals)} ${meta.symbol}` },
+                  { label: "Buyer deposits", value: `${formatAmount(terms.fundedUnits, meta.decimals)} ${meta.symbol}` },
                   ...(view.quote
-                    ? [{ label: "Seller receives on release", value: `${formatAmount(view.quote.sellerClaim)} USDC`, total: true }]
+                    ? [
+                        {
+                          label: "Seller receives on release",
+                          value: `${formatAmount(view.quote.sellerClaim, meta.decimals)} ${meta.symbol}`,
+                          total: true,
+                        },
+                      ]
                     : []),
                 ]}
               />

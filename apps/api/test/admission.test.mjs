@@ -46,7 +46,7 @@ const ENV = {
 
 let counter = 0;
 
-async function signedDraft(store, overrides = {}, { sign = true } = {}) {
+async function signedDraft(store, overrides = {}, { sign = true, buyerAccount = buyer, sellerAccount = seller } = {}) {
   const terms = buildCanonicalTerms(
     {
       buyer: buyer.address,
@@ -82,10 +82,10 @@ async function signedDraft(store, overrides = {}, { sign = true } = {}) {
   });
   if (sign) {
     const { fullTerms } = buildFullTerms(terms, HUB);
-    const typed = dealTermsTypedData(8453, HUB, fullTerms);
+    const typed = dealTermsTypedData(Number(terms.chainId), HUB, fullTerms);
     for (const [role, account] of [
-      ["buyer", buyer],
-      ["seller", seller],
+      ["buyer", buyerAccount],
+      ["seller", sellerAccount],
     ]) {
       await storeDealSignature(store, id, role, await account.signTypedData(typed));
     }
@@ -176,6 +176,72 @@ describe("automated admission", () => {
     assert.equal((await run(store, id, env, broken)).status, 503);
     const roomy = { getLiabilities: async () => 0n };
     assert.equal((await run(store, id, env, roomy)).ok, true);
+
+    // Pending exposure prevents concurrent/sequential admissions from exceeding maxExposureUnits.
+    const { id: second } = await signedDraft(store);
+    const cappedStore = new MemoryStore();
+    const { id: d1 } = await signedDraft(cappedStore);
+    const { id: d2 } = await signedDraft(cappedStore);
+    const tightEnv = { ...ENV, ADMISSION_MAX_EXPOSURE_UNITS: "150000000" };
+    const [r1, r2] = await Promise.all([run(cappedStore, d1, tightEnv, roomy), run(cappedStore, d2, tightEnv, roomy)]);
+    assert.equal([r1.ok, r2.ok].filter(Boolean).length, 1, "at most one concurrent admission within pending exposure cap");
+    void second;
+  });
+
+  it("enforces pair cap symmetrically when buyer and seller roles are swapped", async () => {
+    const store = new MemoryStore();
+    const { id: d1 } = await signedDraft(store);
+    const { id: d2 } = await signedDraft(
+      store,
+      { buyer: seller.address, seller: buyer.address },
+      { buyerAccount: seller, sellerAccount: buyer },
+    );
+    const env = { ...ENV, AGGREGATE_PAIR_CAP_UNITS_PER_24H: "150000000" };
+    assert.equal((await run(store, d1, env)).ok, true);
+    const swapped = await run(store, d2, env);
+    assert.equal(swapped.ok, false);
+    assert.match(swapped.reason, /24h volume limit/);
+  });
+
+  it("normalizes 18-decimal BSC tokens to 6-decimal USD caps", async () => {
+    const BSC_USDT = "0x55d398326f99059fF775485246999027B3197955";
+    const bscEnv = {
+      ...ENV,
+      BASE_CHAIN_ID: "56",
+      USDC_ADDRESS: BSC_USDT,
+      ADMISSION_MAX_PRINCIPAL_UNITS: "200000000", // 200 USD (6 decimals)
+    };
+    const store = new MemoryStore();
+    const { id: okDraft } = await signedDraft(store, {
+      chainId: 56,
+      token: BSC_USDT,
+      tokenSymbol: "USDT",
+      tokenDecimals: 18,
+      principalUnits: (100n * 10n ** 18n).toString(),
+    });
+    const okDecision = await requestAdmission({ store, reader: null, hub: HUB }, okDraft, {
+      env: bscEnv,
+      signer,
+      nowSeconds: NOW,
+      rules: admissionRulesFromEnv(bscEnv),
+    });
+    assert.equal(okDecision.ok, true, okDecision.reason);
+
+    const { id: overDraft } = await signedDraft(store, {
+      chainId: 56,
+      token: BSC_USDT,
+      tokenSymbol: "USDT",
+      tokenDecimals: 18,
+      principalUnits: (250n * 10n ** 18n).toString(),
+    });
+    const denied = await requestAdmission({ store, reader: null, hub: HUB }, overDraft, {
+      env: bscEnv,
+      signer,
+      nowSeconds: NOW,
+      rules: admissionRulesFromEnv(bscEnv),
+    });
+    assert.equal(denied.ok, false);
+    assert.match(denied.reason, /per-deal limit/);
   });
 
   it("reports 503 when no admission key is configured", async () => {

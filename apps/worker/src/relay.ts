@@ -15,12 +15,28 @@ export interface SponsorConfig {
   readonly key: string | null;
   readonly rpcUrl: string | null;
   readonly dailyCapTxs: number;
+  readonly chainId?: number;
 }
 
-export function sponsorConfigFromEnv(): SponsorConfig {
+export function sponsorConfigFromEnv(rpcUrlOverride?: string | null, chainIdOverride?: number): SponsorConfig {
   const key = process.env["SPONSOR_KEY"] ?? null;
-  const rpcUrl = (process.env["BASE_RPC_URLS"] ?? "").split(",").map((s) => s.trim()).filter(Boolean)[0] ?? null;
-  return { key, rpcUrl, dailyCapTxs: Number(process.env["SPONSOR_DAILY_CAP_TXS"] ?? "50") };
+  const rpcUrl =
+    rpcUrlOverride ??
+    ((process.env["BASE_RPC_URLS"] ?? "").split(",").map((s) => s.trim()).filter(Boolean)[0] ?? null);
+  const rawChainId = process.env["BASE_CHAIN_ID"] ?? process.env["CHAIN_ID"];
+  const parsedChainId = rawChainId ? Number(rawChainId) : NaN;
+  const chainId =
+    chainIdOverride !== undefined && Number.isInteger(chainIdOverride) && chainIdOverride > 0
+      ? chainIdOverride
+      : Number.isInteger(parsedChainId) && parsedChainId > 0
+        ? parsedChainId
+        : undefined;
+  return {
+    key,
+    rpcUrl,
+    dailyCapTxs: Number(process.env["SPONSOR_DAILY_CAP_TXS"] ?? "50"),
+    ...(chainId !== undefined ? { chainId } : {}),
+  };
 }
 
 const hex = (value: unknown, field: string): Hash => {

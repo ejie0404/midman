@@ -22,6 +22,9 @@ import {
     Revoked,
     DisputeExhausted,
     BadAward,
+    BadPhase,
+    BadNonce,
+    NotRole,
     Paused,
     NothingToRescue
 } from "../src/DealTypes.sol";
@@ -1003,6 +1006,151 @@ contract MidmanHubTest is Test {
         vm.prank(governance);
         hub.rescueExcess(1_000_000);
         assertEq(usdc.balanceOf(treasury), 1_000_000);
+    }
+
+    function testPauserRotationTimelock() public {
+        address nextPauser = vm.addr(0x5555);
+        vm.prank(pauser);
+        vm.expectRevert(MidmanPolicies.NotGovernance.selector);
+        policies.proposePauser(nextPauser);
+
+        vm.prank(governance);
+        vm.expectRevert(MidmanPolicies.BadAddress.selector);
+        policies.proposePauser(address(0));
+
+        vm.prank(governance);
+        policies.proposePauser(nextPauser);
+
+        vm.prank(governance);
+        vm.expectRevert(MidmanPolicies.TooEarly.selector);
+        policies.executePauser();
+
+        vm.warp(block.timestamp + 72 hours + 1);
+        vm.prank(governance);
+        policies.executePauser();
+        assertEq(policies.pauser(), nextPauser);
+
+        // Old pauser can no longer pause; new pauser can.
+        vm.prank(pauser);
+        vm.expectRevert(NotRole.selector);
+        hub.pauseNewFunding();
+        vm.prank(nextPauser);
+        hub.pauseNewFunding();
+    }
+
+    function testConcessionBlockedInRulingPendingAndForfeitsBondInReview() public {
+        // 1. Concession before review (PH_EVIDENCE) refunds bonds at 0 cost.
+        DealTerms memory a = _terms(P, 10_000);
+        _fund(a, false);
+        _deliver(a.dealId);
+        uint64 openedA = uint64(block.timestamp + 100);
+        vm.warp(openedA);
+        vm.prank(buyer);
+        hub.openDispute(a.dealId, 1, bytes32(0), bytes32(0), 0, new bytes(0));
+        _escalateFresh(a.dealId, bytes32(0), openedA);
+        vm.prank(buyer);
+        hub.approveSeller(a.dealId, bytes32("termv1"), bytes32(0), 0, new bytes(0));
+        (, uint256 arbA) = hub.getClaim(hub.claimIdOf(a.dealId, 5));
+        (, uint256 bBondA) = hub.getClaim(hub.claimIdOf(a.dealId, 3));
+        assertEq(arbA, 0, "no arb cost before review");
+        assertEq(bBondA, 5_000_000, "full bond refunded before review");
+
+        // 2. Buyer conceding during PH_PRIMARY_REVIEW forfeits claimant bond.
+        DealTerms memory b = _terms(P, 10_000);
+        _fund(b, false);
+        _deliver(b.dealId);
+        uint64 openedB = uint64(block.timestamp + 100);
+        vm.warp(openedB);
+        vm.prank(buyer);
+        hub.openDispute(b.dealId, 1, bytes32(0), bytes32(0), 0, new bytes(0));
+        uint64 escB = _escalateFresh(b.dealId, bytes32(0), openedB);
+        vm.warp(escB + 86_400 + 1);
+        hub.advanceToPrimary(b.dealId);
+        vm.prank(buyer);
+        hub.approveSeller(b.dealId, bytes32("termv1"), bytes32(0), 0, new bytes(0));
+        (, uint256 arbB) = hub.getClaim(hub.claimIdOf(b.dealId, 5));
+        (, uint256 bBondB) = hub.getClaim(hub.claimIdOf(b.dealId, 3));
+        assertEq(arbB, 5_000_000, "claimant bond forfeited to arbRecipient");
+        assertEq(bBondB, 0, "no buyer bond refund in primary review");
+
+        // 3. Seller conceding during PH_PRIMARY_REVIEW forfeits respondent bond.
+        DealTerms memory c = _terms(P, 10_000);
+        _fund(c, false);
+        _deliver(c.dealId);
+        uint64 openedC = uint64(block.timestamp + 100);
+        vm.warp(openedC);
+        vm.prank(buyer);
+        hub.openDispute(c.dealId, 1, bytes32(0), bytes32(0), 0, new bytes(0));
+        uint64 escC = _escalateFresh(c.dealId, bytes32(0), openedC);
+        vm.prank(seller);
+        usdc.approve(address(hub), 5_000_000);
+        vm.prank(seller);
+        hub.postRespondentBond(c.dealId, 5_000_000, false, bytes32(0), bytes32(0), 0, new bytes(0), _noReserve());
+        vm.warp(escC + 86_400 + 1);
+        hub.advanceToPrimary(c.dealId);
+        vm.prank(seller);
+        hub.refundBuyer(c.dealId, bytes32("termv1"), bytes32(0), 0, new bytes(0));
+        (, uint256 arbC) = hub.getClaim(hub.claimIdOf(c.dealId, 5));
+        (, uint256 sBondC) = hub.getClaim(hub.claimIdOf(c.dealId, 4));
+        assertEq(arbC, 5_000_000, "respondent bond forfeited to arbRecipient");
+        assertEq(sBondC, 0, "no seller bond refund in primary review");
+
+        // 4. Both approveSeller and refundBuyer revert during PH_RULING_PENDING.
+        DealTerms memory d = _terms(P, 10_000);
+        _fund(d, false);
+        _deliver(d.dealId);
+        uint64 openedD = uint64(block.timestamp + 100);
+        vm.warp(openedD);
+        vm.prank(buyer);
+        hub.openDispute(d.dealId, 1, bytes32(0), bytes32(0), 0, new bytes(0));
+        uint64 escD = _escalateFresh(d.dealId, bytes32(0), openedD);
+        vm.warp(escD + 86_400 + 1);
+        hub.advanceToPrimary(d.dealId);
+        bytes32 rnonce = keccak256("ruling-pending-block");
+        bytes32 rdigest = hub.actionDigest(
+            keccak256(
+                abi.encode(
+                    MidmanDK.RULING_TYPEHASH, d.dealId, hubDigest(d), arbPolicy, uint8(0), rnonce, P, 5_000_000, 0, bytes32("evi"), uint64(1), uint64(block.timestamp + 30 days)
+                )
+            )
+        );
+        hub.queuePrimaryRuling(
+            d.dealId,
+            RulingAuth({
+                origin: 0,
+                rulingNonce: rnonce,
+                sellerAward: P,
+                buyerCost: 5_000_000,
+                sellerCost: 0,
+                evidenceCommitment: bytes32("evi"),
+                authEpoch: 1,
+                queueExpiry: uint64(block.timestamp + 30 days),
+                signatures: _rulingSigs(rdigest, primaryPks, 2)
+            })
+        );
+        vm.prank(buyer);
+        vm.expectRevert(BadPhase.selector);
+        hub.approveSeller(d.dealId, bytes32("termv1"), bytes32(0), 0, new bytes(0));
+        vm.prank(seller);
+        vm.expectRevert(BadPhase.selector);
+        hub.refundBuyer(d.dealId, bytes32("termv1"), bytes32(0), 0, new bytes(0));
+    }
+
+    function testRevokeUnfundedTermsConsumesActionNonce() public {
+        DealTerms memory a = _terms(P, 10_000);
+        DealTerms memory b = _terms(P, 10_000);
+        bytes32 sharedNonce = keccak256("revoke-shared-nonce");
+        uint64 expiry = uint64(block.timestamp + 1 days);
+        bytes32 digA = hub.actionDigest(
+            keccak256(abi.encode(MidmanDK.REVOKE_TYPEHASH, a.dealId, hubDigest(a), seller, sharedNonce, expiry))
+        );
+        hub.revokeUnfundedTerms(a, seller, sharedNonce, expiry, _sig(sellerPk, digA));
+
+        bytes32 digB = hub.actionDigest(
+            keccak256(abi.encode(MidmanDK.REVOKE_TYPEHASH, b.dealId, hubDigest(b), seller, sharedNonce, expiry))
+        );
+        vm.expectRevert(BadNonce.selector);
+        hub.revokeUnfundedTerms(b, seller, sharedNonce, expiry, _sig(sellerPk, digB));
     }
 
     // ---- Head reader (avoids stack juggling in assertions) ----

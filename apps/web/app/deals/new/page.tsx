@@ -7,7 +7,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { keccak256, stringToHex, type Address } from "viem";
-import { quoteFee } from "@midman/shared";
+import { getChainMetadata, minPrincipalUnits, quoteFee } from "@midman/shared";
 import { createDraft, inviteDraft, ApiError } from "../../../lib/api";
 import { formatAmount, formatSpan, parseUSDC } from "../../../lib/money";
 import { CATEGORY_MINIMUMS, isHexAddress } from "../../../lib/deal";
@@ -83,6 +83,8 @@ export default function NewDealPage() {
   const [counterparty, setCounterparty] = useState("");
   const [defaults, setDefaults] = useState<DealDefaults | null>(null);
   const [defaultsError, setDefaultsError] = useState<string | null>(null);
+  const [selectedChainId, setSelectedChainId] = useState<number | null>(null);
+  const [selectedTokenAddress, setSelectedTokenAddress] = useState<string>("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<{ draftId: string; inviteUrl: string } | null>(null);
@@ -90,9 +92,60 @@ export default function NewDealPage() {
 
   useEffect(() => {
     fetchDealDefaults()
-      .then(setDefaults)
+      .then((loaded) => {
+        setDefaults(loaded);
+        const firstChain = loaded.chains?.[0];
+        const cid = firstChain?.chainId ?? loaded.chainId;
+        const firstTok = firstChain?.tokens[0]?.address ?? loaded.tokens?.[0]?.address ?? loaded.usdc;
+        setSelectedChainId(cid);
+        setSelectedTokenAddress(firstTok);
+      })
       .catch((e: unknown) => setDefaultsError(e instanceof Error ? e.message : String(e)));
   }, []);
+
+  const availableChains = useMemo(() => {
+    if (!defaults) return [];
+    if (defaults.chains && defaults.chains.length > 0) return defaults.chains;
+    const meta = getChainMetadata(defaults.chainId);
+    return [
+      {
+        chainId: defaults.chainId,
+        name: meta?.name ?? `Chain ${defaults.chainId}`,
+        nativeSymbol: meta?.nativeSymbol ?? "ETH",
+        explorerUrl: meta?.explorerUrl ?? "https://basescan.org",
+        hub: defaults.hub,
+        usdc: defaults.usdc,
+        tokens: defaults.tokens ?? [
+          { symbol: "USDC", name: "USD Coin", address: defaults.usdc, decimals: 6, supportsEip3009: true },
+        ],
+        policyIds: defaults.policyIds,
+        platformFeeRecipient: defaults.platformFeeRecipient,
+        arbitrationCostRecipient: defaults.arbitrationCostRecipient,
+      },
+    ];
+  }, [defaults]);
+
+  const activeChain = useMemo(() => {
+    return availableChains.find((c) => c.chainId === selectedChainId) ?? availableChains[0] ?? null;
+  }, [availableChains, selectedChainId]);
+
+  const availableTokens = useMemo(() => {
+    if (activeChain?.tokens && activeChain.tokens.length > 0) return activeChain.tokens;
+    if (defaults?.tokens && defaults.tokens.length > 0) return defaults.tokens;
+    return [{ symbol: "USDC", name: "USD Coin", address: defaults?.usdc ?? "", decimals: 6, supportsEip3009: true }];
+  }, [activeChain, defaults]);
+
+  const activeToken = useMemo(() => {
+    return (
+      availableTokens.find((t) => t.address.toLowerCase() === selectedTokenAddress.toLowerCase()) ??
+      availableTokens[0]!
+    );
+  }, [availableTokens, selectedTokenAddress]);
+
+  const tokenDecimals = activeToken.decimals;
+  const tokenSymbol = activeToken.symbol;
+  const minPrincipal = minPrincipalUnits(tokenDecimals);
+  const chainName = activeChain?.name ?? getChainMetadata(defaults?.chainId ?? 8453)?.name ?? "EVM";
 
   const minInspection = CATEGORY_MINIMUMS[category] ?? HOUR;
   // Keep inspection valid when the category changes.
@@ -102,21 +155,27 @@ export default function NewDealPage() {
 
   const amountUnits = useMemo(() => {
     try {
-      return BigInt(parseUSDC(amount));
+      return BigInt(parseUSDC(amount, tokenDecimals));
     } catch {
       return null;
     }
-  }, [amount]);
+  }, [amount, tokenDecimals]);
   const amountError =
-    amount.trim() === "" ? null : amountUnits === null ? "Enter an amount like 250 or 99.50" : amountUnits < 5_000_000n ? "The minimum deal is 5.00 USDC" : null;
+    amount.trim() === ""
+      ? null
+      : amountUnits === null
+        ? "Enter an amount like 250 or 99.50"
+        : amountUnits < minPrincipal
+          ? `The minimum deal is 5.00 ${tokenSymbol}`
+          : null;
 
   const quote = useMemo(() => {
-    if (amountUnits === null || amountUnits < 5_000_000n) return null;
-    const fee = quoteFee(amountUnits, delivery + inspection);
+    if (amountUnits === null || amountUnits < minPrincipal) return null;
+    const fee = quoteFee(amountUnits, delivery + inspection, tokenDecimals);
     const buyerFee = (fee * BigInt(feeBps)) / 10_000n;
     const sellerFee = fee - buyerFee;
     return { fee, buyerDeposits: amountUnits + buyerFee, sellerReceives: amountUnits - sellerFee };
-  }, [amountUnits, delivery, inspection, feeBps]);
+  }, [amountUnits, minPrincipal, tokenDecimals, delivery, inspection, feeBps]);
 
   const counterpartyError =
     counterparty.trim() === ""
@@ -140,7 +199,10 @@ export default function NewDealPage() {
       const me = active.wallet as Address;
       const other = counterparty.trim() as Address;
       const agreementText = [title.trim(), description.trim()].filter(Boolean).join("\n\n");
-      const binding = agreementBindingFromDefaults(defaults);
+      const binding = agreementBindingFromDefaults(defaults, {
+        ...(activeChain ? { chainId: activeChain.chainId } : {}),
+        ...(activeToken.address ? { tokenAddress: activeToken.address } : {}),
+      });
       const created = await createDraft({
         creatorWallet: me,
         // Only this wallet can accept the invite.
@@ -162,6 +224,8 @@ export default function NewDealPage() {
           hub: binding.hub,
           token: binding.token,
           chainId: binding.chainId,
+          tokenSymbol: binding.tokenSymbol ?? tokenSymbol,
+          tokenDecimals: binding.tokenDecimals ?? tokenDecimals,
           fundingDays: 7,
         },
       });
@@ -272,7 +336,47 @@ export default function NewDealPage() {
                     ))}
                   </select>
                 </Field>
-                <Field label="Price (USDC)" htmlFor="amount" error={amountError} hint="Minimum 5.00 USDC.">
+                {availableChains.length > 1 ? (
+                  <Field label="Network" htmlFor="network" hint="Both parties must use this network to fund and settle.">
+                    <select
+                      id="network"
+                      value={activeChain?.chainId ?? ""}
+                      onChange={(e) => {
+                        const nextId = Number(e.target.value);
+                        setSelectedChainId(nextId);
+                        const nextChain = availableChains.find((c) => c.chainId === nextId);
+                        if (nextChain && nextChain.tokens.length > 0) {
+                          const sameSym = nextChain.tokens.find((t) => t.symbol === tokenSymbol);
+                          setSelectedTokenAddress((sameSym ?? nextChain.tokens[0]!).address);
+                        }
+                      }}
+                    >
+                      {availableChains.map((c) => (
+                        <option key={c.chainId} value={c.chainId}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                ) : null}
+                {availableTokens.length > 1 ? (
+                  <Field
+                    label="Currency"
+                    hint={
+                      activeToken.supportsEip3009
+                        ? `${activeToken.name} on ${chainName} (supports gasless deposit).`
+                        : `${activeToken.name} on ${chainName} (uses standard ERC-20 approve).`
+                    }
+                  >
+                    <Segmented
+                      label="Currency"
+                      value={activeToken.address}
+                      options={availableTokens.map((t) => ({ value: t.address, label: t.symbol }))}
+                      onChange={setSelectedTokenAddress}
+                    />
+                  </Field>
+                ) : null}
+                <Field label={`Price (${tokenSymbol})`} htmlFor="amount" error={amountError} hint={`Minimum 5.00 ${tokenSymbol} on ${chainName}.`}>
                   <input id="amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="250.00" />
                 </Field>
                 <Button size="lg" disabled={!step0Valid} onClick={() => setStep(1)}>
@@ -353,17 +457,24 @@ export default function NewDealPage() {
           <span className="eyebrow">Summary</span>
           <h2 style={{ margin: "8px 0 2px" }}>{title.trim() || "Untitled deal"}</h2>
           <p className="small muted">
-            {categoryLabel(category)} · you are the {role}
+            {categoryLabel(category)} · {chainName} · you are the {role}
           </p>
           <div className="amount amount-lg" style={{ margin: "14px 0" }}>
-            {amountUnits !== null ? formatAmount(amountUnits) : "0.00"} <span className="muted" style={{ fontSize: "1rem" }}>USDC</span>
+            {amountUnits !== null ? formatAmount(amountUnits, tokenDecimals) : "0.00"}{" "}
+            <span className="muted" style={{ fontSize: "1rem" }}>
+              {tokenSymbol}
+            </span>
           </div>
           {quote ? (
             <KeyValues
               rows={[
-                { label: "Platform fee", value: `${formatAmount(quote.fee)} USDC` },
-                { label: "Buyer deposits", value: `${formatAmount(quote.buyerDeposits)} USDC` },
-                { label: "Seller receives on release", value: `${formatAmount(quote.sellerReceives)} USDC`, total: true },
+                { label: "Platform fee", value: `${formatAmount(quote.fee, tokenDecimals)} ${tokenSymbol}` },
+                { label: "Buyer deposits", value: `${formatAmount(quote.buyerDeposits, tokenDecimals)} ${tokenSymbol}` },
+                {
+                  label: "Seller receives on release",
+                  value: `${formatAmount(quote.sellerReceives, tokenDecimals)} ${tokenSymbol}`,
+                  total: true,
+                },
               ]}
             />
           ) : (

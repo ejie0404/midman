@@ -3,7 +3,8 @@
 Status: **draft, pre-launch**. There is no live mainnet deployment. This runbook
 describes the reproducible deploy + verification procedure that must be
 executed and recorded in the release manifest before Phase 13 rollout. Contract
-source of truth: `packages/contracts/script/Deploy.s.sol`.
+source of truth: `packages/contracts/script/DeployProd.s.sol` (local dev/mocks:
+`packages/contracts/script/DeployDev.s.sol`).
 
 > Ownership note: the release manifest (`deploy/manifest*.json`) and the strict
 > manifest verifier (`scripts/verify-manifest.mjs`, backed by
@@ -20,7 +21,7 @@ source of truth: `packages/contracts/script/Deploy.s.sol`.
 
 | Role | Purpose | Notes |
 |---|---|---|
-| Broadcaster / `GOVERNANCE` | Deploys + registers the 8 policies | `Deploy.s.sol` requires the broadcaster to equal `GOVERNANCE` for registrations (or transfer governance first). |
+| Broadcaster / `GOVERNANCE` | Deploys + registers the 8 policies | `DeployProd.s.sol` requires the broadcaster to equal `GOVERNANCE` for registrations (or transfer governance first). |
 | Governance timelock / multisig | Sole policy/role authority; 72h rotation, 24h unpause | Must be a multisig/timelock, not an EOA, for production. |
 | `PAUSER` | Funding-only pause | Separate credential from governance. |
 | `ADMISSION_SIGNER` | Signs `FundingAdmission` for every deal | Risk role; cannot settle/redirect. |
@@ -37,8 +38,7 @@ P-15).
 
 ### 1.2 Environment variables
 
-From `.env.example` and `Deploy.s.sol` (all optional; defaults are
-broadcaster/local keys, which are **never** acceptable for mainnet):
+From `.env.example` and `DeployProd.s.sol` (all required in production; no fallback to mocks or local keys):
 
 ```text
 USDC_ADDRESS        # mainnet: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (6 decimals, enforced)
@@ -69,7 +69,7 @@ With no `USDC_ADDRESS`/`FEED_ADDRESS`, the script deploys `MockUSDC`
 
 ```text
 anvil &
-forge script packages/contracts/script/Deploy.s.sol \
+forge script packages/contracts/script/DeployDev.s.sol \
   --rpc-url http://127.0.0.1:8545 --broadcast
 ```
 
@@ -81,6 +81,7 @@ have a harness (`packages/contracts/ABI.md` §5).
 Mainnet MUST pass the pinned token and real feed via env so no mock is deployed:
 
 ```text
+$env:CHAIN_ID="8453" # or 84532 for Base Sepolia staging
 $env:BASE_RPC_URL="https://<base-mainnet-rpc>"
 $env:USDC_ADDRESS="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 $env:FEED_ADDRESS="0xBCF85224fc0756B9Fa45aA7892530B47e10b6433"
@@ -88,9 +89,10 @@ $env:GOVERNANCE="<timelock>"
 $env:PAUSER="<pauser>"
 $env:ADMISSION_SIGNER="<admission>"
 $env:TREASURY="<treasury>"
-# PRIMARY_ADDR_0..2 / FALLBACK_ADDR_0..2 / VETO_ADDR_0..2 have been exported
+# PANEL_PRIMARY, PANEL_FALLBACK, PANEL_VETO (comma-separated, >=5 / >=5 / >=3)
+# POLICY_FEE .. POLICY_CATASTROPHIC (from `node scripts/policy-hash.mjs`)
 
-forge script packages/contracts/script/Deploy.s.sol `
+forge script packages/contracts/script/DeployProd.s.sol `
   --rpc-url $env:BASE_RPC_URL --broadcast `
   --verify --etherscan-api-key $env:ETHERSCAN_API_KEY
 ```
@@ -98,9 +100,8 @@ forge script packages/contracts/script/Deploy.s.sol `
 The script:
 
 1. Deploys `MidmanPolicies(governance, pauser, admission, treasury, feed, primary, fb, veto)`.
-2. Deploys `MidmanHub(usdc, policies)` — reverts if `usdc.decimals() != 6`.
-3. Registers the 8 standard policies and logs every address and policy ID
-   (`Deploy.s.sol:88-95`):
+2. Deploys `MidmanHub(usdc, policies)` — supports 6-decimal USDC/USDT and 18-decimal BSC tokens (`6 <= decimals <= 18`).
+3. Registers the primary token (`registerToken(usdc, primaryDecimals == 6)`), optional `USDT_ADDRESS` (`registerToken(usdt, false)`), and the standard policies (scaling bond minimums to the primary token decimals, e.g. `5e6` for 6-dec chains and `5e18` for BSC).
 
 | Policy ID | ID input | Content hash input |
 |---|---|---|
@@ -119,6 +120,20 @@ The script:
 > inputs. The frozen release records the real content hashes computed from
 > `deploy/policies/*.json` by `scripts/policy-hash.mjs` — the same hashes the
 > strict verifier recomputes in §3.
+
+### 2.3 Multi-Token (USDC + USDT) & Low-Gas Multi-Chain (BSC, Base, Polygon, Arbitrum, Optimism)
+
+- **Recommended low-gas launch pack**: **BNB Smart Chain (`56`)** as primary, plus **Base (`8453`)**, **Polygon (`137`)**, **Arbitrum One (`42161`)**, and **Optimism (`10`)**. Ethereum Mainnet (`1`) is supported in contracts/reader but omitted from default templates due to high L1 gas fees.
+- **Dual tokens on one hub**: set `USDT_ADDRESS=<token>` when running `DeployProd.s.sol` (and in API/worker `.env`). `DeployProd` calls `policies.registerToken(usdt, false)` so buyers use ERC-20 `approve` + `fund(use3009 = false)`.
+- **Chains without an L2 sequencer feed (BSC `56`/`97`, Polygon `137`/`80002`, Ethereum `1`/`11155111`)**: `DeployProd.s.sol` accepts `FEED_ADDRESS=0x0000000000000000000000000000000000000000`; `MidmanPolicies` and `HubDispute` treat `sequencerFeed == address(0)` as always up, and the worker's outage keeper skips watermark updates automatically.
+- **BSC 18-decimal note**: Binance-Peg USDT (`0x55d398326f99059fF775485246999027B3197955`) and Binance-Peg USDC (`0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d`) both have **18 decimals** and are allowance-only. `DeployProd.s.sol` automatically registers the `5e18` bond policy when deploying with an 18-decimal primary token.
+- **Canonical low-gas USDC / USDT addresses**:
+  - **BSC (`56`)**: USDT `0x55d398326f99059fF775485246999027B3197955` (18 dec), USDC `0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d` (18 dec)
+  - **Base (`8453`)**: USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 dec, EIP-3009), USDT `0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2` (6 dec)
+  - **Polygon (`137`)**: USDC `0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359` (6 dec, EIP-3009), USDT `0xc2132D05D31c914a87C6611C10748AEb04B58e8F` (6 dec)
+  - **Arbitrum One (`42161`)**: USDC `0xaf88d065e77c8cC2239327C5EDb3A432268e5831` (6 dec, EIP-3009), USDT `0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9` (6 dec)
+  - **Optimism (`10`)**: USDC `0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85` (6 dec, EIP-3009), USDT `0x94b008aA00579c1307B0EF2c499aD98a8ce58e58` (6 dec)
+- **Multi-chain backend**: set `MIDMAN_CHAINS_JSON` with the array of deployed chain hubs and `NEXT_PUBLIC_RPC_URLS_JSON` at web build time.
 
 ---
 

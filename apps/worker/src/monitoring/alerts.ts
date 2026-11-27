@@ -121,6 +121,7 @@ export class WebhookSink implements AlertSink {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          text: `[Midman ${alert.severity.toUpperCase()}] ${alert.id}: ${alert.summary}`,
           id: alert.id,
           severity: alert.severity,
           summary: alert.summary,

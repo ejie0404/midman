@@ -215,6 +215,9 @@ export interface FundingBundle {
   readonly chainId: number;
   readonly hub: string;
   readonly token: string;
+  readonly tokenSymbol?: string;
+  readonly tokenDecimals?: number;
+  readonly supportsEip3009?: boolean;
   readonly principalUnits: string;
   readonly fundedUnits: string;
   readonly prepaidBuyerFeeUnits: string;
@@ -292,12 +295,21 @@ export function validateFundingBundle(value: unknown, path = "funding-bundle"): 
     throw new ApiValidationError(`${path}.relayActionTemplate.action`, 'expected "fund"');
   const templateParams = needRecord(template["params"], `${path}.relayActionTemplate.params`);
 
+  const tokenSymbolRaw = obj["tokenSymbol"];
+  const tokenDecimalsRaw = obj["tokenDecimals"];
+  const supportsEip3009Raw = obj["supportsEip3009"];
+
   return {
     draftId: needString(obj, "draftId", path),
     dealId: needHash(obj, "dealId", path),
     chainId,
     hub: needAddress(obj, "hub", path),
     token: needAddress(obj, "token", path),
+    ...(typeof tokenSymbolRaw === "string" && tokenSymbolRaw !== "" ? { tokenSymbol: tokenSymbolRaw } : {}),
+    ...(typeof tokenDecimalsRaw === "number" && Number.isInteger(tokenDecimalsRaw)
+      ? { tokenDecimals: tokenDecimalsRaw }
+      : {}),
+    ...(typeof supportsEip3009Raw === "boolean" ? { supportsEip3009: supportsEip3009Raw } : {}),
     principalUnits: needUnits(obj, "principalUnits", path),
     fundedUnits: needUnits(obj, "fundedUnits", path),
     prepaidBuyerFeeUnits: needUnits(obj, "prepaidBuyerFeeUnits", path),

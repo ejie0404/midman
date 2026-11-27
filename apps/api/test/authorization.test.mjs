@@ -624,6 +624,20 @@ describe("assignment authority", () => {
     });
     assert.equal(reviewerRecuse.statusCode, 403);
     process.env["REVIEWER_WALLETS"] = [revA, revB, revC, revD].map((a) => a.address).join(",");
+
+    // Arbitration operator NOT in REVIEWER_WALLETS can assign & recuse revA.
+    const arbAssign = await authedCall(app, arb, "POST", `/review/cases/${DEAL}/assign`, {
+      primary: [revA.address, revB.address],
+      fallback: [revC.address, revD.address],
+      attestation: "operator vetted without reviewer allowlist",
+    });
+    assert.equal(arbAssign.statusCode, 200, JSON.stringify(arbAssign.json()));
+
+    const arbRecuse = await authedCall(app, arb, "POST", `/review/cases/${DEAL}/recuse`, {
+      reviewer: revA.address,
+      reason: "operator recusal",
+    });
+    assert.equal(arbRecuse.statusCode, 200, JSON.stringify(arbRecuse.json()));
     await app.close();
   });
 });

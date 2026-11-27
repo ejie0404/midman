@@ -15,8 +15,10 @@
 // fields (the contract enforces single-use on-chain).
 import { randomBytes } from "node:crypto";
 import { recoverTypedDataAddress, type Address, type Hash } from "viem";
+import { findKnownToken } from "@midman/shared";
 import type { ChainReader } from "@midman/chain";
 import type { Store } from "./db.js";
+import { findConfiguredToken } from "./dealsMeta.js";
 import { buildFullTerms } from "./fullTerms.js";
 import type { CanonicalTerms } from "./terms.js";
 import {
@@ -67,6 +69,9 @@ export interface FundingBundle {
   readonly hub: Address;
   readonly token: Address;
   readonly chainId: number;
+  readonly tokenSymbol: string;
+  readonly tokenDecimals: number;
+  readonly supportsEip3009: boolean;
   readonly principalUnits: string;
   readonly fundedUnits: string;
   readonly prepaidBuyerFeeUnits: string;
@@ -93,10 +98,8 @@ export interface FundingBundle {
     readonly granted: Record<string, string> | null;
   };
   /**
-   * Gasless deposit (EIP-3009): the buyer signs USDC's ReceiveWithAuthorization
-   * for exactly `value`, to the hub, with the nonce fund() derives from
-   * (dealId, agreementDigest, paymentSalt). Only the hub can redeem it
-   * (receive* requires msg.sender == to), and only for this deal.
+   * Gasless deposit (EIP-3009): populated for native 6-decimal USDC tokens that
+   * support ReceiveWithAuthorization; null for USDT and 18-decimal BSC tokens.
    */
   readonly payment3009: {
     readonly from: Address;
@@ -106,7 +109,7 @@ export interface FundingBundle {
     readonly validBefore: string;
     readonly paymentSalt: Hash;
     readonly nonce: Hash;
-  };
+  } | null;
   readonly requiredSignatures: readonly ["buyer", "seller"];
   readonly relayActionTemplate: { readonly action: "fund"; readonly params: { readonly dealId: string } };
 }
@@ -163,23 +166,39 @@ export async function buildFundingBundle(
   if (!draft) throw httpError(404, "Draft not found");
   const terms = draft.terms as CanonicalTerms;
 
-  const hubValue = deps.hub ?? terms["hub"];
+  const hubValue = terms["hub"] ?? deps.hub;
   if (typeof hubValue !== "string" || !ADDRESS_RE.test(hubValue)) {
     throw httpError(400, "hub is not configured (set HUB_ADDRESS or draft.terms.hub)");
   }
   const hub = hubValue as Address;
 
-  const chainIdValue = deps.chainId ?? (terms["chainId"] ? Number(terms["chainId"]) : null);
+  const chainIdValue = terms["chainId"] ? Number(terms["chainId"]) : deps.chainId;
   if (chainIdValue === null || !Number.isInteger(chainIdValue) || chainIdValue <= 0) {
     throw httpError(400, "chainId is not configured (set BASE_CHAIN_ID or draft.terms.chainId)");
   }
   const chainId = chainIdValue;
 
-  const usdcValue = deps.usdc ?? terms["token"];
-  if (typeof usdcValue !== "string" || !ADDRESS_RE.test(usdcValue)) {
-    throw httpError(400, "usdc is not configured (set USDC_ADDRESS or draft.terms.token)");
+  const tokenValue = terms["token"] ?? deps.usdc;
+  if (typeof tokenValue !== "string" || !ADDRESS_RE.test(tokenValue)) {
+    throw httpError(400, "token is not configured (set USDC_ADDRESS or draft.terms.token)");
   }
-  const usdc = usdcValue as Address;
+  const token = tokenValue as Address;
+
+  const configuredToken = findConfiguredToken(chainId, token);
+  const knownToken = findKnownToken(chainId, token);
+  const parsedDecimals = terms["tokenDecimals"] ? Number(terms["tokenDecimals"]) : NaN;
+  const tokenDecimals =
+    Number.isInteger(parsedDecimals) && parsedDecimals >= 6 && parsedDecimals <= 18
+      ? parsedDecimals
+      : configuredToken?.decimals ?? knownToken?.decimals ?? 6;
+  const tokenSymbol =
+    typeof terms["tokenSymbol"] === "string" && terms["tokenSymbol"].trim() !== ""
+      ? terms["tokenSymbol"].trim()
+      : configuredToken?.symbol ?? knownToken?.symbol ?? "USDC";
+  const supportsEip3009 =
+    configuredToken?.supportsEip3009 ??
+    knownToken?.supportsEip3009 ??
+    (tokenDecimals === 6 && tokenSymbol.toUpperCase() === "USDC");
 
   const { fullTerms, agreementDigest } = buildFullTerms(terms, hub);
 
@@ -248,8 +267,11 @@ export async function buildFundingBundle(
     draftId: draft.id,
     dealId: draft.dealId,
     hub,
-    token: usdc,
+    token,
     chainId,
+    tokenSymbol,
+    tokenDecimals,
+    supportsEip3009,
     principalUnits,
     fundedUnits: terms["fundedUnits"] ?? "0",
     prepaidBuyerFeeUnits: terms["prepaidBuyerFeeUnits"] ?? "0",
@@ -275,15 +297,17 @@ export async function buildFundingBundle(
       note: ADMISSION_POLICY_NOTE,
       granted,
     },
-    payment3009: {
-      from: buyerAddress,
-      to: hub,
-      value: terms["fundedUnits"] ?? "0",
-      validAfter: "0",
-      validBefore: String(nowSeconds + PAYMENT_3009_WINDOW_SECONDS),
-      paymentSalt,
-      nonce: paymentNonce(fullTerms["dealId"]!, agreementDigest, paymentSalt),
-    },
+    payment3009: supportsEip3009
+      ? {
+          from: buyerAddress,
+          to: hub,
+          value: terms["fundedUnits"] ?? "0",
+          validAfter: "0",
+          validBefore: String(nowSeconds + PAYMENT_3009_WINDOW_SECONDS),
+          paymentSalt,
+          nonce: paymentNonce(fullTerms["dealId"]!, agreementDigest, paymentSalt),
+        }
+      : null,
     requiredSignatures: ["buyer", "seller"] as const,
     relayActionTemplate: { action: "fund", params: { dealId: draft.dealId } },
   };

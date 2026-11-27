@@ -1,7 +1,7 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { MemoryStore } from "@midman/store";
-import { QUEUES, describeJob, drainRelayOnce, runPassOnce } from "../dist/index.js";
+import { QUEUES, describeJob, drainRelayOnce, runPassOnce, runWorkerCycle } from "../dist/index.js";
 import { processRelayJob } from "../dist/relay.js";
 import { progressionPass, escapePass, dueAction } from "../dist/progression.js";
 import { reconcile } from "../dist/reconcile.js";
@@ -257,6 +257,30 @@ describe("reconciliation", () => {
     const result = await reconcile({ reader: fakeReader({}, {}, 200n, 150n), hub: HUB, usdc: USDC });
     assert.equal(result.ok, false);
   });
+
+  it("reconciles multiple tokens independently via getTokenLiabilities", async () => {
+    const USDT = "0x55d398326f99059fF775485246999027B3197955";
+    const multiReader = {
+      async getTokenLiabilities(_hub, token) {
+        return token === USDC ? 100n : 500n;
+      },
+      async getTokenBalance(token) {
+        return token === USDC ? 120n : 400n; // USDT shortfall!
+      },
+    };
+    const bad = await reconcile({
+      reader: multiReader,
+      hub: HUB,
+      usdc: USDC,
+      tokens: [
+        { address: USDC, symbol: "USDC" },
+        { address: USDT, symbol: "USDT" },
+      ],
+    });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.liabilities, 600n);
+    assert.equal(bad.balance, 520n);
+  });
 });
 
 describe("reminders", () => {
@@ -296,5 +320,46 @@ describe("runPassOnce", () => {
     const counts = await runPassOnce({ store, reader, hub: HUB, usdc: USDC }, 1000100 + 3600 + 3600 + 1);
     assert.equal(counts.relay, 1);
     assert.ok(counts.progression >= 0);
+  });
+
+  it("skips heavy housekeeping when runHousekeeping=false and staggers multi-chain cycles", async () => {
+    const store = new MemoryStore();
+    let liabilityCalls = 0;
+    const reader = {
+      ...fakeReader({ [DEAL]: deal() }, {}, 100n, 100n),
+      async getLiabilities() {
+        liabilityCalls += 1;
+        return 100n;
+      },
+    };
+    const skipped = await runPassOnce({ store, reader, hub: HUB, usdc: USDC }, 1_000_000, {
+      runHousekeeping: false,
+    });
+    assert.equal(skipped.housekeepingSkipped, 1);
+    assert.equal(liabilityCalls, 0);
+
+    const sleeps = [];
+    const env1 = { store, reader, hub: HUB, usdc: USDC, chainId: 56 };
+    const env2 = { store, reader, hub: HUB, usdc: USDC, chainId: 8453 };
+    await runWorkerCycle([env1, env2], 1_000_000, 1, {
+      staggerMs: 1000,
+      housekeepingEvery: 4,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assert.deepEqual(sleeps, [1000]);
+    assert.equal(liabilityCalls, 0);
+
+    await runWorkerCycle([env1, env2], 1_000_030, 4, {
+      staggerMs: 1000,
+      housekeepingEvery: 4,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assert.deepEqual(sleeps, [1000, 1000]);
+    // On housekeeping tick (tick 4), each chain runs reconcile() + monitoring CapacityMeter (2 reads per chain).
+    assert.equal(liabilityCalls, 4);
   });
 });
